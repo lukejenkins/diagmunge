@@ -27,8 +27,11 @@ from .transport import (
     parse_dge1_header,
     resync_frame_boundary,
 )
+from .guard import DiagRequestRefused, ReadOnlyGuard
 
 __all__ = [
+    "DiagRequestRefused",
+    "ReadOnlyGuard",
     "DiagClient",
     "Dge1SeqTracker",
     "parse_dge1_header",

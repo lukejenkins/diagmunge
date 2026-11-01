@@ -58,8 +58,9 @@ Guards, mirroring the at-rest diaggulp normalizer's Gate 0:
   **refused** (exit 3) unless ``--allow-f3-loss``.
 
 ``--verify-crc`` to a throwaway path stays quiet and costs nothing extra.
-To keep the F3, run an F3 extractor such as ``diag_f3_extract.py`` first
-(persists ``<cap>.f3.jsonl``), or simply archive the raw HDLC.
+To keep the F3, persist it to ``<cap>.f3.jsonl`` with an F3 extractor first
+(a source checkout carries one, and the warning names it), or simply archive
+the raw HDLC.
 
 Pipeline usage:
     diaggulp.py /dev/ttyUSB2 | hdlc_to_dlf.py - capture.dlf
@@ -272,6 +273,33 @@ def _persisted_f3_sidecar(input_path: str) -> Path | None:
     return None
 
 
+#: Said instead of a command when this install has no F3 extractor.
+NO_EXTRACTOR = "(no F3 extractor in this install: keep the raw HDLC capture instead)"
+
+
+def _f3_extractor_command(input_path: str) -> str | None:
+    """The source checkout's F3 extractor command for ``input_path``, or None.
+
+    The extractor lives in the checkout's tools directory, found through
+    ``diaggrok.paths``; a plain install has neither, and naming a script it
+    does not have would send the user looking for something that is not there.
+    """
+    try:
+        from diaggrok.paths import _repo_root
+
+        root = _repo_root()
+    except Exception:
+        return None
+    tool = root / "tools" / "diag_f3_extract.py"
+    if not tool.is_file():
+        return None
+    return f".venv/bin/python {tool.relative_to(root)} {input_path}"
+
+
+def _f3_remedy(input_path: str) -> str:
+    return _f3_extractor_command(input_path) or NO_EXTRACTOR
+
+
 def _is_archival_output(output: str) -> bool:
     """True when ``output`` names a file inside the capture corpus.
 
@@ -441,8 +469,8 @@ def main() -> int:
             "under CAPTURES_ROOT. The re-frame keeps only 0x10 LOG "
             "records, so archiving the result destroys the capture's F3 "
             "ground truth — refused by default for archival outputs. Extract "
-            "F3 to a persisted .f3.jsonl first (e.g. diag_f3_extract.py). "
-            "Non-archival outputs are never refused, only warned about."
+            "F3 to a persisted <capture>.f3.jsonl first. Non-archival outputs "
+            "are never refused, only warned about."
         ),
     )
     args = parser.parse_args()
@@ -518,7 +546,7 @@ def main() -> int:
                 f"away.\n"
                 f"  Fix — persist the F3 first, then re-run this exact "
                 f"command; the sidecar clears this gate:\n"
-                f"    diag_f3_extract.py {args.input}\n"
+                f"    {_f3_remedy(args.input)}\n"
                 f"  Or, if you only want the CRC check, write the byproduct "
                 f"somewhere outside CAPTURES_ROOT:\n"
                 f"    hdlc_to_dlf.py --verify-crc {args.input} <scratch-dir>/crc.dlf\n"
@@ -610,7 +638,7 @@ def main() -> int:
                 f"it scans clean (same record count, format: dlf) but its F3 "
                 f"ground truth is gone. Keep the raw capture, "
                 f"or persist the F3 first:\n"
-                f"    diag_f3_extract.py {args.input}"
+                f"    {_f3_remedy(args.input)}"
             )
         print(
             f"hdlc_to_dlf: ⚠️  WARNING — {dropped_f3:,} F3 message frame(s) "

@@ -113,7 +113,7 @@ def test_f3_bearing_file_output_warns_but_still_converts(tmp_path):
     assert out.exists() and out.stat().st_size > 0, "conversion must still happen"
     assert "WARNING" in res.stderr
     assert "F3 message frame" in res.stderr
-    assert "diag_f3_extract.py" in res.stderr, "must name the remedy, not just the loss"
+    assert _names_the_remedy(res.stderr), "must name the remedy, not just the loss"
 
 
 def test_warning_counts_bare_and_wrapped_f3_together(tmp_path):
@@ -158,7 +158,7 @@ def test_archival_output_with_f3_is_refused(tmp_path):
     assert res.returncode == 3
     assert not out.exists(), "a refusal must leave no partial artifact behind"
     assert "refusing" in res.stderr.lower()
-    assert "diag_f3_extract.py" in res.stderr
+    assert _names_the_remedy(res.stderr)
 
 
 def test_archival_refusal_is_overridable(tmp_path):
@@ -374,3 +374,35 @@ def test_dropped_f3_count_prefers_crc_verified_counters():
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__]))
+
+
+# --- the remedy names only a tool this install has -----------------
+
+def _names_the_remedy(stderr: str) -> bool:
+    """A checkout names its extractor; a plain install says to keep the raw HDLC."""
+    from diagmunge.munge.hdlc_to_dlf import NO_EXTRACTOR, _f3_extractor_command
+
+    want = _f3_extractor_command("x")
+    return ("diag_f3_extract.py" in stderr) if want else (NO_EXTRACTOR in stderr)
+
+
+@needs_corpus_root
+def test_extractor_named_only_when_the_checkout_has_it(tmp_path, monkeypatch):
+    import diaggrok.paths as dp
+    from diagmunge.munge import hdlc_to_dlf as h
+
+    (tmp_path / "tools").mkdir()
+    monkeypatch.setattr(dp, "_repo_root", lambda: tmp_path)
+    assert h._f3_extractor_command("cap.bin") is None
+    assert h._f3_remedy("cap.bin") == h.NO_EXTRACTOR
+    (tmp_path / "tools" / "diag_f3_extract.py").write_text("")
+    cmd = h._f3_extractor_command("cap.bin")
+    assert cmd is not None and cmd.endswith("diag_f3_extract.py cap.bin")
+
+
+def test_no_extractor_without_diaggrok_paths(monkeypatch):
+    """A decoders-only diaggrok has no paths module at all."""
+    from diagmunge.munge import hdlc_to_dlf as h
+
+    monkeypatch.setitem(sys.modules, "diaggrok.paths", None)  # import raises
+    assert h._f3_extractor_command("cap.bin") is None

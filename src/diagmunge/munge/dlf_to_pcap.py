@@ -177,7 +177,7 @@ def _iter_pcap_container_records(cap: Path):
     ``diaggrok.dlf.iter_records`` recognises a pcap container but raises
     ``UnsupportedFormatError`` — the dependency-free library reader does not take
     the DGE1-over-UDP carve. diaggrok's pcap-native
-    :func:`diaggrok.diag_source.open_diag_source` does: it deframes the
+    :func:`diagmunge.diag_source.open_diag_source` does: it deframes the
     DGE1-over-UDP DIAG stream in a ``.pcap`` / ``.pcapng`` (optionally ``.zst``)
     container, streaming with constant memory, and yields a :class:`Record` whose
     ``log_time`` is the same ts64 ``iter_records`` reports (both come from
@@ -194,7 +194,7 @@ def _iter_pcap_container_records(cap: Path):
     that owns the multi-part ``.NN.pcapng.zst`` layout, whereas this front-end
     converts an individual capture container.
     """
-    from diaggrok.diag_source import open_diag_source
+    from diagmunge.diag_source import open_diag_source
     for rec in open_diag_source(str(cap)):
         yield rec.log_code, rec.log_time, rec.payload
 

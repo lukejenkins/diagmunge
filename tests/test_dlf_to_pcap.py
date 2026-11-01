@@ -29,7 +29,9 @@ LOG_LTE_RRC_OTA_MSG = 0xB0C0
 _V20_HEADER_SIZE = 19
 
 
-def _make_v20_b0c0(channel_type, body, *, pci=100, earfcn=2300, sfn=512, subfn=3):
+def _make_v20_b0c0(channel_type, body, *, pci=0x64, earfcn=2300, sfn=512, subfn=3):
+    # pci in hex: the synthetic-cell convention the shared PII gate's
+    # earfcn-pci-pair rule (diaggrok.pii_scan) leaves alone.
     buf = bytearray(_V20_HEADER_SIZE)
     buf[0] = 20
     buf[1] = 15

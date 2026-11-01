@@ -24,6 +24,12 @@ import threading
 import time
 from struct import pack, unpack_from, calcsize
 
+# Top-level, not lazy: stdlib-only, and binding it here keeps the raised
+# DiagRequestRefused the same class object callers imported, even if
+# sys.modules is purged and diagmunge re-imported (a lazy import would then
+# resolve a fresh module and its exception would escape `except`).
+from .guard import resolve_guard
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -380,6 +386,41 @@ def _resolve_diag_endpoints(dev, iface, ep_in, ep_out):
     if r_out is None:
         r_out = _M3100_DIAG_EP_OUT
     return r_iface, r_in, r_out
+
+
+def _claim_libusb_iface(dev, num: int, usb_util):
+    """Claim interface ``num``; return a callable that undoes everything.
+
+    If a kernel driver (``option``, ``qcserial``...) holds the interface it is
+    detached first, and the returned release function hands it back after
+    releasing the claim. Without the reattach, a libusb run on a modem that
+    also has a working tty left that tty gone until someone rebound the driver
+    by hand through sysfs (measured on an EG25-G ``2c7c:0125`` if00, whose
+    ``ttyUSB`` vanished after one libusb dump). ``diag_libusb_pty.py`` already
+    reattached on exit; this gives every ``from_libusb`` caller the same.
+
+    A probe that loses (:func:`_select_diag_candidate`) closes its transport,
+    so its interface gets its driver back too, not only the chosen one.
+    ``usb_util`` is ``usb.util``, passed in so pyusb stays a lazy import.
+    """
+    detached = bool(dev.is_kernel_driver_active(num))
+    if detached:
+        dev.detach_kernel_driver(num)
+    usb_util.claim_interface(dev, num)
+
+    def _release() -> None:
+        try:
+            usb_util.release_interface(dev, num)
+        finally:
+            if detached:
+                try:
+                    dev.attach_kernel_driver(num)
+                except Exception as exc:  # noqa: BLE001 — device may be gone
+                    logger.warning(
+                        "libusb DIAG: could not reattach the kernel driver "
+                        "to interface %d: %s", num, exc)
+
+    return _release
 
 
 class _LibusbTransport:
@@ -1206,11 +1247,29 @@ class DiagClient:
     but does NOT append a CRC.  Set _no_crc=True for this mode.
     """
 
-    def __init__(self, transport, no_crc: bool = False):
+    _guard = None   # class default: a __new__-built client (tests) is unguarded
+
+    def __init__(self, transport, no_crc: bool = False, guard=None):
         self._transport = transport
         self._pend = b''
         self._no_crc = no_crc
         self.broker_info: dict | None = None    # diagbroker OK reply
+        self.guard = guard
+
+    @property
+    def guard(self):
+        """Request guard checked by :meth:`send` before any byte is written.
+
+        ``None`` (default) sends anything. ``"read_only"`` refuses write-class
+        and unknown requests with :class:`diagmunge.guard.DiagRequestRefused`;
+        a callable ``guard(request_bytes)`` is used as-is. Settable
+        after a factory built the client: ``client.guard = "read_only"``.
+        """
+        return self._guard
+
+    @guard.setter
+    def guard(self, spec) -> None:
+        self._guard = resolve_guard(spec)
 
     # --- Factory methods ---
 
@@ -1330,12 +1389,9 @@ class DiagClient:
             transport releases exactly the interface that probe claimed.
             """
             num, e_in, e_out = cand
-            if dev.is_kernel_driver_active(num):
-                dev.detach_kernel_driver(num)
-            usb.util.claim_interface(dev, num)
             return _LibusbTransport(
                 dev, num, e_in, e_out,
-                release_fn=lambda: usb.util.release_interface(dev, num))
+                release_fn=_claim_libusb_iface(dev, num, usb.util))
 
         explicit = iface is not None and ep_in is not None and ep_out is not None
         candidates = [] if explicit or not probe else _diag_iface_candidates(dev, iface)
@@ -1522,8 +1578,11 @@ class DiagClient:
     # --- Send / Recv ---
 
     def send(self, opcode: int, payload: bytes) -> None:
-        """Encapsulate and send a DIAG packet."""
-        self._transport.write(self._hdlc_encapsulate(bytes([opcode]) + payload))
+        """Encapsulate and send a DIAG packet (after the guard, if one is set)."""
+        request = bytes([opcode]) + payload
+        if self._guard is not None:
+            self._guard(request)
+        self._transport.write(self._hdlc_encapsulate(request))
 
     def recv(
         self,

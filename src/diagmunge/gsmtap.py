@@ -290,7 +290,7 @@ del _nas_code
 #      ``gsmtap.version`` + ``gsmtap.version.invalid`` and flags a v3 frame as an
 #      unknown version, so neither the position NOR the inner RRC/NAS PDU
 #      dissects. (Both SCAT and qcsuper still emit plain v2.)
-#   2. Osmocom has NOT assigned a geolocation metadata tag as of 2026-08 — the
+#   2. Osmocom has NOT assigned a geolocation metadata tag — the
 #      v3 metadata registry is still in flux — so there is no "correct" tag to
 #      encode against.
 # Consequently the position tag below is a diaggrok-private experimental value,

@@ -67,13 +67,19 @@ oracle in the tests, never as a source.
 ## Installation
 
 Neither `diagmunge` nor `diaggrok` is on PyPI yet; install straight
-from GitHub:
+from GitHub, at a release tag:
 
 ```bash
-pip install "diagmunge @ git+https://github.com/lukejenkins/diagmunge@main"
+pip install "diagmunge @ git+https://github.com/lukejenkins/diagmunge@v2026.10.31"
 # with extras:
-pip install "diagmunge[munge] @ git+https://github.com/lukejenkins/diagmunge@main"
+pip install "diagmunge[munge] @ git+https://github.com/lukejenkins/diagmunge@v2026.10.31"
 ```
+
+Install at a tag, not `@main`. pip compares direct-URL requirements by URL
+string, so `diagmunge@main` in the same `pip install` as a tool that pins
+`diagmunge@v2026.10.31` fails with `ResolutionImpossible`, even when both name the
+same commit. If you only want a tool (`diaggulp`, `diaggpsd`), install the tool
+alone and let it pull the libraries at the tags it pins.
 
 ## Dependencies
 
@@ -88,9 +94,12 @@ extras cover the lazy integrations:
 
 `import diagmunge` never requires any of them; all are imported lazily
 at their call sites. Because `diaggrok` is not on PyPI yet, the `decode`
-and `munge` extras resolve it via a git+https direct URL
-(`git+https://github.com/lukejenkins/diaggrok@main`) until further
-notice.
+and `munge` extras resolve it via a git+https direct URL pinned to a
+diaggrok release tag (`git+https://github.com/lukejenkins/diaggrok@v2026.10.31`).
+
+`diagmunge.diag_source` (the pcap-native DIAG record source behind
+`diaggulp --pcap` replay) needs `diaggrok` too, and reads capture files with
+`diaggulp`'s container reader, so install `diaggulp` to use it on a capture.
 
 ## Constellation position
 

@@ -25,6 +25,7 @@ from diagmunge.transport import (
     _M3100_DIAG_EP_IN,
     _M3100_DIAG_EP_OUT,
     _M3100_DIAG_IFACE,
+    _claim_libusb_iface,
     _diag_iface_candidates,
     _resolve_diag_endpoints,
     _select_diag_candidate,
@@ -374,3 +375,82 @@ def test_select_treats_a_raising_probe_as_a_miss_and_still_closes_it():
     assert chosen == (4, 0x85, 0x03)
     assert opened[0].cand[0] == 3 and opened[0].closed
     assert not transport.closed
+
+
+# --- kernel-driver reattach on close ----------------------------------
+
+class _DriverDev:
+    """Records the detach / claim / release / attach calls, in order."""
+
+    def __init__(self, driver_bound, attach_raises=False):
+        self.bound = driver_bound
+        self.calls = []
+        self._attach_raises = attach_raises
+
+    def is_kernel_driver_active(self, num):
+        return self.bound
+
+    def detach_kernel_driver(self, num):
+        self.calls.append(("detach", num))
+        self.bound = False
+
+    def attach_kernel_driver(self, num):
+        self.calls.append(("attach", num))
+        if self._attach_raises:
+            raise usb_core.USBError("No such device")
+        self.bound = True
+
+
+class _FakeUsbUtil:
+    def __init__(self, release_raises=False):
+        self._release_raises = release_raises
+
+    def claim_interface(self, dev, num):
+        dev.calls.append(("claim", num))
+
+    def release_interface(self, dev, num):
+        dev.calls.append(("release", num))
+        if self._release_raises:
+            raise usb_core.USBError("busy")
+
+
+def test_a_detached_driver_is_reattached_after_the_release():
+    dev = _DriverDev(driver_bound=True)
+    release = _claim_libusb_iface(dev, 0, _FakeUsbUtil())
+    assert dev.calls == [("detach", 0), ("claim", 0)]
+    release()
+    assert dev.calls[2:] == [("release", 0), ("attach", 0)]
+    assert dev.bound
+
+
+def test_an_interface_with_no_driver_is_not_given_one():
+    dev = _DriverDev(driver_bound=False)
+    _claim_libusb_iface(dev, 3, _FakeUsbUtil())()
+    assert dev.calls == [("claim", 3), ("release", 3)]
+    assert not dev.bound
+
+
+def test_the_driver_is_reattached_even_when_the_release_fails():
+    dev = _DriverDev(driver_bound=True)
+    release = _claim_libusb_iface(dev, 0, _FakeUsbUtil(release_raises=True))
+    with pytest.raises(usb_core.USBError):
+        release()
+    assert ("attach", 0) in dev.calls
+
+
+def test_a_failed_reattach_is_logged_not_raised(caplog):
+    dev = _DriverDev(driver_bound=True, attach_raises=True)
+    release = _claim_libusb_iface(dev, 2, _FakeUsbUtil())
+    with caplog.at_level("WARNING", logger="diagmunge.transport"):
+        release()
+    assert "reattach the kernel driver to interface 2" in caplog.text
+
+
+def test_closing_the_transport_reattaches_the_driver():
+    dev = _DriverDev(driver_bound=True)
+    bulk = _FakeBulkDev()
+    release = _claim_libusb_iface(dev, 0, _FakeUsbUtil())
+    t = _LibusbTransport(bulk, 0, 0x81, 0x01, read_timeout_ms=10,
+                         release_fn=release)
+    t.close()
+    assert dev.calls[-2:] == [("release", 0), ("attach", 0)]

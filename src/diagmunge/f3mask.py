@@ -127,7 +127,12 @@ def build_ext_msg_config_get_mask_request(
     return pack("<BHH", sub_cmd, ss_id_first, ss_id_last)
 
 
-def parse_ext_msg_mask_table_reply(body: bytes):
+#: Bytes before the u32 array in the SDX72 sub_cmd 3 reply: sub_cmd u8 @0,
+#: status u16 @1. See :func:`parse_ext_msg_mask_table_reply`.
+_EXT_MSG_RT_SHORT_HDR_LEN = 3
+
+
+def parse_ext_msg_mask_table_reply(body: bytes, ss_id_first: "int | None" = None):
     """Parse a 0x7D sub_cmd 2/3 mask-table reply → ``(sub_cmd, first, last, status, masks)``.
 
     Wire, hardware-verified on a live EG25-G (MDM9607,
@@ -155,8 +160,31 @@ def parse_ext_msg_mask_table_reply(body: bytes):
     Returns ``None`` when the body is too short, is not a mask-table reply, or
     does not hold a whole number of u32 entries — so a truncated reply can never
     be read as "the mask is 0".
+
+    ⛔ **SDX72 (and the SDX62 parts that drift the same way) answer sub_cmd 3
+    with a 3-byte header**: ``03 <status u16 = 1>`` and then one u32 per
+    SSID of the range, with no ss_id_first / ss_id_last echo. Measured on a T99W640
+    X01: after SET_RT_MASK 500..506 = ``0x11..0x17`` the reply is ``030100`` +
+    those seven values. Read with the 7-byte header it loses the range's first
+    entry, and a single-SSID range reads as empty. Pass the requested
+    ``ss_id_first`` to tell the forms apart: the long form echoes it at
+    ``[1:3]``, the short form has the status ``1`` there. ``first == 1`` is
+    ambiguous and reads as the long form. For the short form the returned
+    ``first`` / ``last`` are the requested first and ``first + n - 1``, not
+    wire fields. Sub_cmd 2 and SET_RT_MASK replies keep the 7-byte header on
+    the same part.
     """
     from struct import unpack_from
+
+    if (ss_id_first is not None and len(body) > _EXT_MSG_RT_SHORT_HDR_LEN
+            and body[0] == EXT_MSG_GET_RT_MASK
+            and (len(body) - _EXT_MSG_RT_SHORT_HDR_LEN) % 4 == 0):
+        echoed, = unpack_from("<H", body, 1)
+        if echoed != ss_id_first and echoed == 1:
+            n = (len(body) - _EXT_MSG_RT_SHORT_HDR_LEN) // 4
+            masks = [unpack_from("<I", body, _EXT_MSG_RT_SHORT_HDR_LEN + 4 * i)[0]
+                     for i in range(n)]
+            return body[0], ss_id_first, ss_id_first + n - 1, echoed, masks
 
     if len(body) < EXT_MSG_MASK_TABLE_HDR_LEN:
         return None
@@ -342,7 +370,7 @@ def read_ext_msg_rt_mask(
     op, body = result
     if op != DIAG_EXT_MSG_CONFIG_F:
         return None
-    parsed = parse_ext_msg_mask_table_reply(body)
+    parsed = parse_ext_msg_mask_table_reply(body, ss_id_first=ss_id_first)
     if parsed is None:
         return None
     return parsed[4]
