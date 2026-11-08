@@ -1,9 +1,27 @@
 [project]
 name = "diagmunge"
-version = "0.1.0"
+version = "2026.11.8"
 description = "Shared Qualcomm DIAG transport core (+ format-munge tools)"
 license = "Apache-2.0"
 requires-python = ">=3.11"
+readme = "README.md"
+authors = [{ name = "Luke Jenkins" }]
+keywords = ["diag", "modem", "cellular", "baseband", "lte", "5g"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Telecommunications Industry",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Communications",
+    "Topic :: System :: Hardware",
+]
 # Core transport (TCP / UDP / raw-fd) is stdlib-only — mirrors diaggrok.
 dependencies = []
 
@@ -16,24 +34,28 @@ serial = ["pyserial"]
 libusb = ["pyusb"]
 # The decode helper (DiagClient.observe_codes) imports diaggrok.frame lazily.
 # Inward-only dependency edge: diagmunge -> diaggrok, never the reverse.
-# diaggrok is not on PyPI (yet) — resolve via a PEP 508 direct git+https URL
-# until it is published there, then revert these to the bare name. Direct-URL
-# deps also mean this package itself cannot be uploaded to PyPI as-is; that is
-# fine while both install straight from GitHub. Pinned to a diaggrok release
-# tag this package's suite was verified against; bump it with each re-verify.
-decode = ["diaggrok @ git+https://github.com/lukejenkins/diaggrok@v2026.10.31"]
+# A bare PyPI name with a floor at the diaggrok release this package's suite
+# was verified against. PyPI rejects direct-URL (git+https) deps, and
+# pip compares those by URL string, which made mixed installs unresolvable.
+# Release order: diaggrok must be on PyPI before this package is uploaded.
+decode = ["diaggrok>=2026.11.8"]
 # The munge CLI tools decode HDLC/DLF via diaggrok (hard functional dep, imported
 # at module top level — but only when a munge tool is invoked, so bare
 # `import diagmunge` stays diaggrok-free).
-munge = ["diaggrok @ git+https://github.com/lukejenkins/diaggrok@v2026.10.31"]
+munge = ["diaggrok>=2026.11.8"]
 
 [project.scripts]
 diagmunge-hdlc-to-dlf = "diagmunge.munge.hdlc_to_dlf:main"
 diagmunge-capture-dlf = "diagmunge.munge.capture_dlf_from_diag:main"
 diagmunge-dlf-to-pcap = "diagmunge.munge.dlf_to_pcap:main"
 
+[project.urls]
+Homepage = "https://github.com/lukejenkins/diagmunge"
+Source = "https://github.com/lukejenkins/diagmunge"
+Changelog = "https://github.com/lukejenkins/diagmunge/releases"
+
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

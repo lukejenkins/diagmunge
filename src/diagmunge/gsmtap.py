@@ -40,8 +40,11 @@ GSMTAP_UDP_PORT = 4729
 GSMTAP_VERSION = 0x02
 GSMTAP_HDR_LEN_WORDS = 4  # header length in 32-bit words = 16 bytes
 
-# arfcn flag bits (Osmocom gsmtap.h): bit 14 marks an uplink PDU.
+# arfcn flag bits (Osmocom gsmtap.h): bit 15 marks a PCS-band ARFCN and bit 14
+# an uplink PDU; only the low 14 bits (GSMTAP_ARFCN_MASK) carry the channel.
+GSMTAP_ARFCN_F_PCS = 0x8000
 GSMTAP_ARFCN_F_UPLINK = 0x4000
+GSMTAP_ARFCN_MASK = 0x3FFF
 
 GSMTAP_TYPE_LTE_RRC = 0x0D
 
@@ -76,6 +79,22 @@ class GsmtapFrame:
     timeslot: int = 0
     signal_dbm: int = 0
     snr_db: int = 0
+    # The full radio channel, NOT serialised into the header. The v2 ``arfcn``
+    # field holds only 14 bits (GSMTAP_ARFCN_MASK), so an LTE EARFCN of 16384+
+    # (bands 41/42/43/66/71, ...) cannot ride in it. Producers that
+    # write pcapng carry it in the per-packet comment via channel_comment().
+    earfcn: Optional[int] = None
+
+    def channel_comment(self) -> Optional[str]:
+        """``"earfcn=<n>"`` for a pcapng per-packet comment, or None.
+
+        This is how a pcap reader sees the channel when the 14-bit ``arfcn``
+        field cannot hold it: Wireshark ``frame.comment contains "earfcn=66436"``.
+        Emitted for every frame with a known EARFCN (not only the oversized
+        ones), so a per-channel filter works the same on every band."""
+        if self.earfcn is None or self.earfcn < 0:
+            return None
+        return f"earfcn={self.earfcn}"
 
     def to_bytes(self) -> bytes:
         """Serialise to the 16-byte big-endian GSMTAP header + payload."""
@@ -209,17 +228,19 @@ def encode_0xb0c0(record: Any) -> GsmtapFrame | None:
     )
     if sub_type is None:
         return None
-    # GSMTAP arfcn is u16; LTE EARFCN can exceed 65535 (e.g. band 66). Clamp
-    # an out-of-range EARFCN to 0 rather than emit a corrupted value — it is
-    # informational only and not needed for dissection.
+    # GSMTAP v2 arfcn carries only 14 bits: 0x8000 is the PCS flag and 0x4000
+    # the uplink flag. An EARFCN of 16384+ (band 41/42/43 sets the PCS bit;
+    # band 66/71 exceed u16 outright) would mis-flag the frame, so it is written
+    # as 0 here and the full value rides on ``earfcn`` instead.
     earfcn = getattr(record, "earfcn", 0) or 0
-    arfcn = earfcn if 0 <= earfcn <= _U16_MAX else 0
+    arfcn = earfcn if 0 <= earfcn <= GSMTAP_ARFCN_MASK else 0
     return GsmtapFrame(
         type=GSMTAP_TYPE_LTE_RRC,
         sub_type=sub_type,
         payload=msg_data,
         arfcn=arfcn,
         frame_number=getattr(record, "sfn", 0) or 0,
+        earfcn=earfcn if earfcn >= 0 else None,
     )
 
 

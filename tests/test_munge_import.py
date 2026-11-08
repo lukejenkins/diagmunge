@@ -16,8 +16,13 @@ def test_munge_modules_import_and_expose_main():
 def test_core_import_stays_diaggrok_free():
     # Importing the top-level package must NOT pull in the munge subpackage
     # (which would drag diaggrok into the stdlib-only core transport).
-    for cached in [m for m in sys.modules if m.startswith("diagmunge.munge")]:
-        del sys.modules[cached]
-    import diagmunge  # noqa: F401
-
-    assert "diagmunge.munge.hdlc_to_dlf" not in sys.modules
+    #
+    # This used to purge diagmunge.munge.* in-process and never restore
+    # it. Every later test then held class objects the code under test no
+    # longer used. The in-process form was also vacuous: `diagmunge` itself
+    # stayed cached, so `import diagmunge` re-ran nothing. A fresh interpreter
+    # measures the real thing, as test_framefilter_5529 does.
+    import subprocess
+    code = ("import sys, diagmunge; "
+            "sys.exit(1 if 'diagmunge.munge.hdlc_to_dlf' in sys.modules else 0)")
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0

@@ -140,14 +140,25 @@ def test_import_diagmunge_stays_diaggrok_free():
     # eagerly import it. Assert the submodule is not auto-loaded.
     import importlib
     import sys as _sys
-    for m in [k for k in _sys.modules if k.startswith("diagmunge")]:
-        del _sys.modules[m]
-    importlib.import_module("diagmunge")
-    assert "diagmunge.munge.dlf_to_pcap" not in _sys.modules
-    # The output framers import diaggrok.codes at top level, so the same rule
-    # holds for them: `import diagmunge` must not load them either.
-    for m in ("gsmtap", "gsmtap_sink", "exported_pdu"):
-        assert f"diagmunge.{m}" not in _sys.modules
+    # Restore the original modules afterwards. A test module that imported
+    # diagmunge at collection holds the ORIGINAL objects; left purged, a later
+    # `from diagmunge import DiagClient` inside a tool builds a second class, and
+    # that test's monkeypatch on the first one silently misses: four
+    # test_diag_ts_f_anchor_libusb_6539 tests dialled real libusb / TCP.
+    saved = {k: v for k, v in _sys.modules.items() if k.startswith("diagmunge")}
+    try:
+        for m in list(saved):
+            del _sys.modules[m]
+        importlib.import_module("diagmunge")
+        assert "diagmunge.munge.dlf_to_pcap" not in _sys.modules
+        # The output framers import diaggrok.codes at top level, so the same rule
+        # holds for them: `import diagmunge` must not load them either.
+        for m in ("gsmtap", "gsmtap_sink", "exported_pdu"):
+            assert f"diagmunge.{m}" not in _sys.modules
+    finally:
+        for m in [k for k in _sys.modules if k.startswith("diagmunge")]:
+            del _sys.modules[m]
+        _sys.modules.update(saved)
 
 
 def test_runs_against_a_diaggrok_without_ts64_cal(tmp_path, monkeypatch, capsys):
@@ -166,6 +177,60 @@ def test_runs_against_a_diaggrok_without_ts64_cal(tmp_path, monkeypatch, capsys)
     assert bare.main([str(cap), "-o", str(out)]) == 0
     assert len(list(_iter_pcap_gsmtap(out.read_bytes()))) == 1
     assert "synthetic" in capsys.readouterr().err
+
+
+def _one_frame_capture(tmp_path):
+    return _write_capture(tmp_path, [
+        (LOG_LTE_RRC_OTA_MSG, 1000, _make_v20_b0c0(
+            LTE_RRC_V20_CHANNEL_UL_CCCH, b"\xaa\xbb")),
+    ])
+
+
+def test_no_gnss_anchor_says_the_clock_is_synthetic(tmp_path, capsys):
+    # ts64_cal IS present, but the capture holds no 0x1476 record with a
+    # valid GPS time. The frames get run-time stamps; stderr must say so.
+    cap = _one_frame_capture(tmp_path)
+    assert dlf_to_pcap.main([str(cap), "-o", str(tmp_path / "o.pcap")]) == 0
+    err = capsys.readouterr().err
+    assert "no 0x1476 record with a valid GPS time" in err
+    assert "synthetic" in err
+
+
+class _StubCal:
+    def __init__(self, calibrated, anchors=0, reject_reason=None):
+        self.is_calibrated = calibrated
+        self.num_anchors = anchors
+        self.reject_reason = reject_reason
+
+    def ts64_to_unix(self, ts64):
+        return 1_700_000_000.0
+
+
+def test_calibrated_capture_prints_no_synthetic_note(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dlf_to_pcap, "build_calibrator",
+                        lambda recs: _StubCal(True, anchors=150))
+    cap = _one_frame_capture(tmp_path)
+    assert dlf_to_pcap.main([str(cap), "-o", str(tmp_path / "o.pcap")]) == 0
+    assert "synthetic" not in capsys.readouterr().err
+
+
+def test_rejected_anchors_name_the_reject_reason(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dlf_to_pcap, "build_calibrator",
+                        lambda recs: _StubCal(False, anchors=3,
+                                              reject_reason="drift out of range"))
+    cap = _one_frame_capture(tmp_path)
+    assert dlf_to_pcap.main([str(cap), "-o", str(tmp_path / "o.pcap")]) == 0
+    err = capsys.readouterr().err
+    assert "3 GNSS anchor(s) rejected: drift out of range" in err
+    assert "synthetic" in err
+
+
+def test_explicit_synthetic_time_prints_no_note(tmp_path, capsys):
+    # --synthetic-time is the user asking for it; no warning is owed.
+    cap = _one_frame_capture(tmp_path)
+    assert dlf_to_pcap.main([str(cap), "-o", str(tmp_path / "o.pcap"),
+                             "--synthetic-time"]) == 0
+    assert "no 0x1476" not in capsys.readouterr().err
 
 
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not on PATH")

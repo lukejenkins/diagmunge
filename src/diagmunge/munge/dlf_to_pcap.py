@@ -25,7 +25,7 @@ from pathlib import Path
 import diaggrok
 from diagmunge import exported_pdu, gsmtap
 from diaggrok.dlf import iter_records, UnsupportedFormatError, UnknownFormatError
-from diagmunge.pcap import PcapWriter, udp4_frame
+from diagmunge.pcap import PcapngWriter, PcapWriter, udp4_frame
 
 # GNSS ts64->UTC calibration is OPTIONAL: a diaggrok without ts64_cal (the public
 # carve does not ship it) still converts, on the synthetic monotonic clock that
@@ -36,6 +36,24 @@ except ImportError:
     build_calibrator = None
 
 _FRAME_STEP_S = 0.001  # 1 ms between successive synthetic-timestamp frames
+
+
+def _uncalibrated_note(calibrator) -> str | None:
+    """One stderr line saying why frame times fell back to the synthetic clock.
+
+    None when the calibrator is usable. Without this, a capture whose 0x1476
+    records hold no GPS fix (week 65535) got today's date on every frame, which
+    looks exactly like a calibrated pcap.
+    """
+    if calibrator is None or calibrator.is_calibrated:
+        return None
+    if calibrator.num_anchors == 0:
+        why = "no 0x1476 record with a valid GPS time"
+    else:
+        why = (f"{calibrator.num_anchors} GNSS anchor(s) rejected: "
+               f"{calibrator.reject_reason or 'no usable fit'}")
+    return (f"dlf_to_pcap: {why}; frame timestamps are synthetic "
+            f"(run time, not capture time)")
 _COMPRESSION_SUFFIXES = (".gz", ".bz2", ".xz", ".zst")
 # ``.pcapng`` is the pcap-native DIAG capture container; ``iter_records`` refuses
 # to deframe it, so a pcap capture is routed through diaggrok's DGE1-over-UDP
@@ -85,8 +103,12 @@ class PcapSink:
         if frame is None:
             self.encode_skipped += 1
             return False
-        self._writer.write_frame(
-            ts_unix, udp4_frame(frame.to_bytes(), dst_port=gsmtap.GSMTAP_UDP_PORT))
+        wire = udp4_frame(frame.to_bytes(), dst_port=gsmtap.GSMTAP_UDP_PORT)
+        if isinstance(self._writer, PcapngWriter):
+            # pcapng carries the full EARFCN the 14-bit GSMTAP arfcn cannot.
+            self._writer.write_frame(ts_unix, wire, comment=frame.channel_comment())
+        else:
+            self._writer.write_frame(ts_unix, wire)
         self.written += 1
         self.by_sub[frame.sub_type] = self.by_sub.get(frame.sub_type, 0) + 1
         return True
@@ -241,8 +263,10 @@ def _nr_output(gsmtap_out: Path) -> Path:
     the GSMTAP path's Ethernet link type. Shared with diaggulp's live path.
     """
     name = gsmtap_out.name
-    if name.endswith(".pcap"):
-        name = name[: -len(".pcap")]
+    for suffix in (".pcapng", ".pcap"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
     return gsmtap_out.parent / (name + ".nr.pcap")
 
 
@@ -250,7 +274,10 @@ def _open_outputs(out_path: Path, *, with_nr=True):
     """Open the GSMTAP writer (+ optional NR sibling). Returns
     (writer, nr_writer, files, nr_path)."""
     f = open(out_path, "wb")
-    writer = PcapWriter(f)
+    # A ``.pcapng`` output gets per-packet comments carrying the full LTE EARFCN,
+    # which the 14-bit GSMTAP arfcn field cannot hold for bands 41/66/71.
+    writer = (PcapngWriter(f, application="diagmunge dlf_to_pcap")
+              if Path(out_path).suffix == ".pcapng" else PcapWriter(f))
     files = [f]
     nr_writer = None
     nr_path = None
@@ -278,7 +305,10 @@ def main(argv=None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("capture", help="DIAG/HDLC/DLF capture (optionally compressed)")
     ap.add_argument("-o", "--output",
-                    help="output .pcap (default <capture>.diaggrok.pcap)")
+                    help="output .pcap (default <capture>.diaggrok.pcap); a "
+                         ".pcapng path also writes a per-packet 'earfcn=<n>' "
+                         "comment, the only place a band 41/66/71 EARFCN "
+                         "survives")
     ap.add_argument("--log-code", action="append", metavar="CODE",
                     help="restrict to this hex log code (repeatable); "
                          "default = all pcap-eligible codes")
@@ -333,6 +363,9 @@ def main(argv=None) -> int:
                       "timestamps are synthetic", file=sys.stderr)
             else:
                 calibrator = build_calibrator(_records())
+                note = _uncalibrated_note(calibrator)
+                if note:
+                    print(note, file=sys.stderr)
 
         writer, nr_writer, files, nr_path = _open_outputs(out)
     except (UnsupportedFormatError, UnknownFormatError) as exc:

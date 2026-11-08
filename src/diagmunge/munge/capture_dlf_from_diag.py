@@ -71,6 +71,11 @@ def main() -> int:
         else:
             print('[cap] WARNING: no SPC accepted; continuing (modem may not gate LOG_CONFIG)', flush=True)
 
+    # Read-only from here on. The guard goes on AFTER the optional SPC
+    # step: --spc is an explicit operator request (0x41, which the guard denies),
+    # and only LOG_CONFIG follows it.
+    diag.guard = 'read_only'
+
     print(f'[cap] clearing all log masks', flush=True)
     diag.subscribe_logs([])
 

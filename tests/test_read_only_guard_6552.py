@@ -238,8 +238,9 @@ def test_the_guard_can_be_turned_on_after_a_factory_built_the_client():
 
 
 def test_unlock_spc_is_refused_under_the_guard():
-    # unlock_spc sends 0x46. A wrong security password is processed by real
-    # modems (15 in one survey fleet), so a read-only tool must not send it.
+    # unlock_spc sends DIAG_SPC_F 0x41; it used to send PASSWORD 0x46.
+    # Both are on the deny list: SPC and password commands change modem
+    # security state, so a read-only tool must not send either.
     t = _RecordingTransport()
     with pytest.raises(DiagRequestRefused):
         DiagClient(t, guard="read_only").unlock_spc()

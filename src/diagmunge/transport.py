@@ -68,7 +68,8 @@ DIAG_LOG_F = 16           # opcode for log packets pushed by modem
 DIAG_LOG_CONFIG_F = 115   # opcode for log configuration command
 DIAG_NV_WRITE_F = 39      # opcode for NV item write
 DIAG_SUBSYS_CMD_F = 75    # opcode for subsystem command
-DIAG_SPC_F = 0x46         # opcode for Service Programming Code unlock
+DIAG_SPC_F = 0x41         # Service Programming Code (diagcmd.h 65); validates the code
+DIAG_PASSWORD_F = 0x46    # security password (diagcmd.h 70); NOT the SPC. EG25-G acks any body
 
 _LOG_CFG_RETRIEVE_RANGES = 1
 _LOG_CFG_SET_MASK = 3
@@ -817,6 +818,37 @@ def parse_dge1_header(datagram: bytes) -> "tuple[bytes, int, bool] | None":
     return payload, seq, bool(flags & 0x01)
 
 
+# Process-wide dedupe of the per-gap WARNING lines. One ingest walks the
+# same DGE1 stream in several legs (census, text/F3 carves, the .dlf carve), and
+# each leg owns a fresh tracker, so one real gap was printed once PER LEG (6x on
+# a 2-part drive) -- read from a log, that is 6x the loss. The key carries the
+# stream's identity (first seq + restart epoch) so every replay of ONE stream
+# collapses to one line, while a live stream that RESTARTs (diagbarf re-spawn
+# re-baselines the seq) or a different capture in the same process still warns.
+# Repeats are demoted to DEBUG, never dropped; the tracker's own counters are
+# untouched, so gap_report() is exactly what it was.
+_GAP_LOG_SEEN: "collections.OrderedDict[tuple, None]" = collections.OrderedDict()
+_GAP_LOG_SEEN_MAX = 4096
+_GAP_LOG_LOCK = threading.Lock()
+
+
+def _gap_log_level(key: tuple) -> int:
+    """WARNING the first time this process logs ``key``, DEBUG after."""
+    with _GAP_LOG_LOCK:
+        if key in _GAP_LOG_SEEN:
+            return logging.DEBUG
+        _GAP_LOG_SEEN[key] = None
+        if len(_GAP_LOG_SEEN) > _GAP_LOG_SEEN_MAX:
+            _GAP_LOG_SEEN.popitem(last=False)
+        return logging.WARNING
+
+
+def _reset_gap_log_dedupe() -> None:
+    """Forget every logged gap (tests; a long-lived process between captures)."""
+    with _GAP_LOG_LOCK:
+        _GAP_LOG_SEEN.clear()
+
+
 class Dge1SeqTracker:
     """Per-stream DGE1 sequence-gap accounting.
 
@@ -916,7 +948,9 @@ class Dge1SeqTracker:
                 # missing by the (implausible) gap. Flag it so gap_report()
                 # tells the operator to bind to a specific dst instead.
                 self._stream_switches += 1
-                logger.warning(
+                logger.log(
+                    _gap_log_level(("switch", self._first_seq, self._restarts,
+                                    self._expected, seq)),
                     "DGE1 implausible forward gap %d (expected %d got %d) — "
                     "likely a SECOND stream on a 0.0.0.0-bound socket; not "
                     "counting as loss. Bind to a specific dst to split.",
@@ -926,8 +960,10 @@ class Dge1SeqTracker:
                 self._mark_seen(seq)
                 return True
             self._missing += gap
-            logger.warning("DGE1 seq gap: expected %d got %d (%d lost; %d total)",
-                           self._expected, seq, gap, self._missing)
+            logger.log(_gap_log_level(("gap", self._first_seq, self._restarts,
+                                       self._expected, seq)),
+                       "DGE1 seq gap: expected %d got %d (%d lost; %d total)",
+                       self._expected, seq, gap, self._missing)
             self._expected = (seq + 1) & 0xFFFFFFFF
             self._received += 1
             self._mark_seen(seq)
@@ -1864,20 +1900,30 @@ class DiagClient:
         logger.info(f"Log subscription complete for {len(log_codes)} code(s)")
 
     def unlock_spc(self, spc: str = "000000") -> bool:
-        """Send a DIAG SPC (Service Programming Code) unlock — opcode 0x46.
+        """Send a DIAG SPC (Service Programming Code) — ``DIAG_SPC_F`` (0x41).
 
-        Some modems (notably the Quectel EG25/EC25 MDM9607 family) gate the
-        ``DIAG_LOG_CONFIG_F`` handshake behind an SPC unlock: ``subscribe_logs``
-        fails with ``DIAG_BAD_CMD_F`` (0x13) until the SPC is accepted. Call
-        this BEFORE ``subscribe_logs`` to enable SIM-less / locked-modem log
-        streaming; first observed on a SIM-less cell-search capture on an
-        EG25-G.
+        A field report said that the Quectel EG25-G (MDM9607) gates
+        ``DIAG_LOG_CONFIG_F`` behind an SPC, and this method used to send
+        ``DIAG_PASSWORD_F`` (0x46) for it. A live A/B on two EG25-G builds
+        (01.003.01.003 and A0.301.A0.301, one fresh boot per arm) found
+        :
+
+        * LOG_CONFIG and log streaming work with no auth step at all, from
+          the first probe after boot. The gate does not reproduce.
+        * 0x41 checks the code: ``"000000"`` gets ``01``; a wrong code gets
+          no reply.
+        * 0x46 answers ``01`` to any body, so a True built on it meant nothing.
+
+        So this sends 0x41, the DIAG SPC command, and a True
+        return now means the modem accepted this code. Callers treat False as
+        "continue anyway", which is right for a modem that does not gate.
 
         The 6-byte SPC body convention varies by vendor: Quectel and
         chipset-vendor reference firmware is ``"000000"`` (six ASCII zeros);
         Telit LM960A18 is ``"0000"`` (four ASCII zeros, NUL-padded to 6). The
-        string is encoded as ASCII and NUL-padded (or truncated) to exactly 6
-        bytes.
+        Telit form was learned while this sent 0x46, which accepts any body,
+        so it is unverified under 0x41. The string is encoded as ASCII and
+        NUL-padded (or truncated) to exactly 6 bytes.
 
         Returns:
             ``True`` if the modem accepted the SPC (status byte == 1),
@@ -1886,7 +1932,7 @@ class DiagClient:
             LOG_CONFIG will still stream after a rejected/absent SPC.
         """
         body = spc.encode("ascii", "ignore")[:6].ljust(6, b"\x00")
-        result = self._send_recv(DIAG_SPC_F, body, timeout=4.0)
+        result = self._send_recv(DIAG_SPC_F, body, timeout=4.0)  # wrong code -> silence
         if result is None:
             logger.warning(f"SPC unlock {spc!r}: no response")
             return False

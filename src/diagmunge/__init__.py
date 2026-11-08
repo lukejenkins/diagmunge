@@ -19,6 +19,7 @@ from .transport import (
     DIAG_LOG_F,
     DIAG_NV_WRITE_F,
     DIAG_SPC_F,
+    DIAG_PASSWORD_F,
     DIAG_SUBSYS_CMD_F,
     DIAG_VERNO_F,
     DiagClient,
@@ -44,4 +45,5 @@ __all__ = [
     "DIAG_NV_WRITE_F",
     "DIAG_SUBSYS_CMD_F",
     "DIAG_SPC_F",
+    "DIAG_PASSWORD_F",
 ]
