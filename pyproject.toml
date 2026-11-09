@@ -1,14 +1,15 @@
 [project]
 name = "diagmunge"
-version = "2026.11.8"
+version = "2026.11.8.post1"
 description = "Shared Qualcomm DIAG transport core (+ format-munge tools)"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 readme = "README.md"
 authors = [{ name = "Luke Jenkins" }]
-keywords = ["diag", "modem", "cellular", "baseband", "lte", "5g"]
+keywords = ["diag", "modem", "cellular", "baseband", "lte", "5g", "pcap", "gsmtap", "hdlc"]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Environment :: Console",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Telecommunications Industry",
@@ -32,7 +33,7 @@ serial = ["pyserial"]
 # for raw-USB-only DIAG modems (Inseego M3100 SDX65, Foxconn/T99W MHI variants)
 # that expose no ttyUSB/cdc-wdm node. Core stays stdlib-only when pyusb absent.
 libusb = ["pyusb"]
-# The decode helper (DiagClient.observe_codes) imports diaggrok.frame lazily.
+# The decode helper (DiagClient.wait_for_log_codes) imports diaggrok.frame lazily.
 # Inward-only dependency edge: diagmunge -> diaggrok, never the reverse.
 # A bare PyPI name with a floor at the diaggrok release this package's suite
 # was verified against. PyPI rejects direct-URL (git+https) deps, and

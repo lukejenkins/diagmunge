@@ -14,10 +14,21 @@ build on.
 ```python
 import diagmunge
 
-client = diagmunge.DiagClient.from_tcp_server(host, port)   # or .from_serial(port)
-for frame in client.iter_frames():
-    ...
+client = diagmunge.DiagClient.from_serial("/dev/ttyUSB0")   # or .from_tcp_client(host, port)
+client.subscribe_logs([0xB0C0, 0xB0E2])                      # arm the mask (skip if a daemon owns it)
+try:
+    while True:
+        opcode, payload = client.recv(timeout=30.0)            # one de-framed HDLC frame
+        if opcode == diagmunge.DIAG_LOG_F:
+            ...                                                # decode with diaggrok, or store
+finally:
+    client.close()
 ```
+
+`recv()` returns one `(opcode, payload)` frame at a time, already
+unescaped and CRC-checked, and raises `TimeoutError` when nothing arrives
+in time. To split and filter the stream yourself, `read_raw()` returns the
+raw, still-escaped HDLC bytes instead.
 
 Re-exported at the top level: `DiagClient`, `Dge1SeqTracker`,
 `parse_dge1_header`, and the `DIAG_*` opcode constants. Internal transport
@@ -86,7 +97,8 @@ extras cover the lazy integrations:
 | Extra | Pulls | Used by |
 |-------|-------|---------|
 | `diagmunge[serial]` | `pyserial` | `DiagClient.from_serial()` |
-| `diagmunge[decode]` | `diaggrok` | `DiagClient.observe_codes()` |
+| `diagmunge[libusb]` | `pyusb` | `DiagClient.from_libusb()` |
+| `diagmunge[decode]` | `diaggrok` | `DiagClient.wait_for_log_codes()` |
 | `diagmunge[munge]` | `diaggrok` | the `diagmunge.munge` CLI tools |
 
 `import diagmunge` never requires any of them; all are imported lazily
@@ -101,7 +113,7 @@ PyPI, at least the release this diagmunge was tested against.
 
 ```
                  diaggrok   (pure DECODE library; never depends on diagmunge)
-                    ▲  (lazy: observe_codes -> diaggrok.frame.parse_outer_frame)
+                    ▲  (lazy: wait_for_log_codes -> diaggrok.frame.parse_outer_frame)
                     │
                  diagmunge  (this: shared DiagClient transport + munge tools)
                  ▲   ▲   ▲
@@ -122,9 +134,9 @@ follow.
 
 ## License
 
-Apache License 2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+Apache License 2.0. See [`LICENSE`](https://github.com/lukejenkins/diagmunge/blob/main/LICENSE) and [`NOTICE`](https://github.com/lukejenkins/diagmunge/blob/main/NOTICE).
 
 The measured QSH-trace masksets
-([`src/diagmunge/data/`](src/diagmunge/data/QSH_MASKSET_MEASURED.md)) come with
+([`src/diagmunge/data/`](https://github.com/lukejenkins/diagmunge/blob/main/src/diagmunge/data/QSH_MASKSET_MEASURED.md), also installed as `diagmunge/data/QSH_MASKSET_MEASURED.md`) come with
 **no warranty**. Read their document, which also says how they were measured,
 before arming one.

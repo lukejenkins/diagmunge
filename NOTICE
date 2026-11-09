@@ -28,7 +28,9 @@ how it was measured, before arming it.
 Optional integrations are lazy and never required to import diagmunge:
   * pyserial (BSD): imported inside DiagClient.from_serial(); the
     serial transport only. Declared as the `serial` extra.
+  * pyusb (BSD-3-Clause): imported inside DiagClient.from_libusb(); the
+    direct-USB transport only. Declared as the `libusb` extra.
   * diaggrok (Apache-2.0, sibling repo): imported inside
-    DiagClient.observe_codes() for the decode helper only. Declared as
+    DiagClient.wait_for_log_codes() for the decode helper only. Declared as
     the `decode` extra. The dependency edge is inward-only
     (diagmunge -> diaggrok); diaggrok never depends on diagmunge.
