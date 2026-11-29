@@ -63,9 +63,9 @@ To keep the F3, persist it to ``<cap>.f3.jsonl`` with an F3 extractor first
 the raw HDLC.
 
 Pipeline usage:
-    diaggulp.py /dev/ttyUSB2 | hdlc_to_dlf.py - capture.dlf
-    hdlc_to_dlf.py raw_capture.bin - | dlf_to_jsonl.py - parsed.jsonl
-    diaggulp.py /dev/ttyUSB2 | hdlc_to_dlf.py - - | dlf_to_jsonl.py - out.jsonl
+    diaggulp /dev/ttyUSB2 -o - | diagmunge-hdlc-to-dlf - capture.dlf
+    diagmunge-hdlc-to-dlf raw_capture.bin - | diaggpsd-dlf-to-jsonl - parsed.jsonl
+    diaggulp /dev/ttyUSB2 -o - | diagmunge-hdlc-to-dlf - - | diaggpsd-dlf-to-jsonl - out.jsonl
 
 Use "-" for stdin/stdout.
 
@@ -419,8 +419,8 @@ def _carry_anchor_sidecar(input_path: str, output_path: str) -> bool:
 def main() -> int:
     import argparse
 
+    # No hard-coded prog: --help names the console script it was run as.
     parser = argparse.ArgumentParser(
-        prog="hdlc_to_dlf.py",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

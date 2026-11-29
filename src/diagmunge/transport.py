@@ -215,8 +215,29 @@ _M3100_DIAG_EP_OUT = 0x02
 # full timeout (the ipc function swallows the write and stays mute), so this
 # bounds worst-case auto-detect at roughly timeout x len(candidates).
 _DIAG_PROBE_TIMEOUT = 2.0
-# libusb reports a timed-out bulk transfer as USBError(errno=110 / ETIMEDOUT).
+# Open errors a PCIe MHI DIAG channel returns for a few seconds after a long
+# request burst, while the driver re-probes it: EIO (node present, channel
+# wedged) and ENOTCONN (endpoint dropped). An idle pause clears both, so
+# DiagClient.from_serial(open_retries=N) waits and retries on these alone.
+TRANSIENT_OPEN_ERRNOS = frozenset({errno.EIO, errno.ENOTCONN})
+# libusb reports a timed-out bulk transfer as LIBUSB_ERROR_TIMEOUT (-7). pyusb
+# raises it as USBTimeoutError with the errno mapped through the HOST's errno
+# table: 110 on Linux, 60 on macOS. Matching only 110 ended the reader on the
+# first idle second on macOS.
 _USB_ETIMEDOUT = 110
+_LIBUSB_ERROR_TIMEOUT = -7
+
+
+def _is_usb_timeout(exc) -> bool:
+    """True when a pyusb ``USBError`` is an idle-transfer timeout on any host."""
+    import errno as _errno
+    import usb.core
+    timeout_cls = getattr(usb.core, "USBTimeoutError", None)
+    if timeout_cls is not None and isinstance(exc, timeout_cls):
+        return True
+    if getattr(exc, "backend_error_code", None) == _LIBUSB_ERROR_TIMEOUT:
+        return True
+    return exc.errno in (_errno.ETIMEDOUT, _USB_ETIMEDOUT)
 
 
 def _diag_iface_candidates(dev, iface=None):
@@ -389,6 +410,81 @@ def _resolve_diag_endpoints(dev, iface, ep_in, ep_out):
     return r_iface, r_in, r_out
 
 
+def _usb_serial_of(dev) -> "str | None":
+    """A device's iSerial string, or None if it has none / cannot be read."""
+    try:
+        return dev.serial_number
+    except Exception:  # pyusb raises ValueError/USBError on unreadable strings
+        return None
+
+
+def _usb_path_of(dev) -> "str | None":
+    """A device's sysfs port path (``1-1.4.4``), or None if pyusb can't say."""
+    try:
+        ports = dev.port_numbers
+        return f"{dev.bus}-{'.'.join(str(p) for p in ports)}" if ports else None
+    except Exception:  # noqa: BLE001 — older libusb backends lack port numbers
+        return None
+
+
+def find_libusb_device(vid: int, pid: int, serial: "str | None" = None, *,
+                       path: "str | None" = None, _find=None):
+    """The ONE USB device for ``vid:pid`` (and ``serial`` / ``path``), or raise.
+
+    Several units of one model share a VID:PID: three Inseego SDX55 units on one
+    host all enumerate as ``05c6:90b6``. ``usb.core.find`` returns
+    whichever the bus lists first, so DIAG used to land on an arbitrary unit
+    with nothing to say so. Now an ambiguous match is an error that lists the
+    serials and port paths; ``serial`` picks by iSerial, ``path`` by USB port
+    path (the sysfs name, e.g. ``1-1.4.4``).
+
+    Some units also share the iSerial: two Alcatel MW41TMs both report the
+    placeholder ``1234567890ABCDE``. A serial that matches more than one unit
+    is therefore refused too, never first-wins; ``path`` is the handle then.
+    When both are given they must name the same unit.
+    """
+    if _find is None:
+        import usb.core
+        _find = usb.core.find
+    devs = list(_find(find_all=True, idVendor=vid, idProduct=pid) or [])
+    if not devs:
+        raise RuntimeError(
+            f"libusb DIAG device {vid:04x}:{pid:04x} not found "
+            "(is it enumerated / in a DIAG-exposing composition?)")
+    hits = devs
+    if path is not None:
+        hits = [d for d in hits if _usb_path_of(d) == path]
+        if not hits:
+            seen = sorted(str(_usb_path_of(d)) for d in devs)
+            raise RuntimeError(
+                f"no {vid:04x}:{pid:04x} at USB path {path!r} "
+                f"(present: {', '.join(seen)})")
+    if serial is not None:
+        by_serial = [d for d in hits if _usb_serial_of(d) == serial]
+        if not by_serial:
+            if path is not None:
+                raise RuntimeError(
+                    f"{vid:04x}:{pid:04x} at USB path {path} has serial "
+                    f"{_usb_serial_of(hits[0])!r}, not {serial!r}")
+            seen = sorted(str(_usb_serial_of(d)) for d in devs)
+            raise RuntimeError(
+                f"no {vid:04x}:{pid:04x} with serial {serial!r} "
+                f"(present: {', '.join(seen)})")
+        if len(by_serial) > 1:
+            paths = sorted(str(_usb_path_of(d)) for d in by_serial)
+            raise RuntimeError(
+                f"{len(by_serial)} {vid:04x}:{pid:04x} units share serial "
+                f"{serial!r} (USB paths {', '.join(paths)}): pick one by "
+                "--usb-path")
+        return by_serial[0]
+    if len(hits) > 1:
+        seen = sorted(f"{_usb_serial_of(d)}@{_usb_path_of(d)}" for d in hits)
+        raise RuntimeError(
+            f"{len(hits)} devices match {vid:04x}:{pid:04x} "
+            f"(serial@path {', '.join(seen)}): pick one by serial or --usb-path")
+    return hits[0]
+
+
 def _claim_libusb_iface(dev, num: int, usb_util):
     """Claim interface ``num``; return a callable that undoes everything.
 
@@ -483,7 +579,7 @@ class _LibusbTransport:
                 chunk = self.dev.read(self._ep_in, self._read_size,
                                       timeout=self._read_timeout_ms)
             except usb.core.USBError as exc:
-                if exc.errno == _USB_ETIMEDOUT:
+                if _is_usb_timeout(exc):
                     continue  # no data this window — poll the stop flag and retry
                 if self._stop.is_set():
                     break
@@ -1310,8 +1406,36 @@ class DiagClient:
     # --- Factory methods ---
 
     @classmethod
-    def from_serial(cls, port: str = '/dev/ttyUSB0', baudrate: int = 115200) -> 'DiagClient':
-        """Open a serial DIAG port (e.g. /dev/ttyUSB0 on USB-connected Quectel)."""
+    def from_serial(cls, port: str = '/dev/ttyUSB0', baudrate: int = 115200, *,
+                    open_retries: int = 0, retry_backoff_s: float = 1.5,
+                    guard=None) -> 'DiagClient':
+        """Open a serial DIAG port (a USB tty such as /dev/ttyUSB0, or a PCIe/MHI
+        character device).
+
+        ``open_retries`` retries the open after a transient error: ``EIO`` (5)
+        or ``ENOTCONN`` (107), which a PCIe MHI DIAG channel returns for a few
+        seconds after a long burst of requests while it re-probes itself. Attempt
+        ``n`` waits ``retry_backoff_s * n`` seconds first. Any other error is
+        raised at once, and the last transient one after the retries run out.
+        ``guard`` is set on the new client (see :attr:`guard`).
+        """
+        attempt = 0
+        while True:
+            try:
+                client = cls._from_serial_once(port, baudrate)
+            except OSError as exc:
+                if exc.errno not in TRANSIENT_OPEN_ERRNOS or attempt >= open_retries:
+                    raise
+                attempt += 1
+                logger.debug(f"DIAG port {port}: transient open error ({exc}); "
+                             f"retry {attempt}/{open_retries}")
+                time.sleep(retry_backoff_s * attempt)
+                continue
+            client.guard = guard
+            return client
+
+    @classmethod
+    def _from_serial_once(cls, port: str, baudrate: int) -> 'DiagClient':
         import termios
         from serial import Serial, SerialException
 
@@ -1372,7 +1496,9 @@ class DiagClient:
     def from_libusb(cls, vid: int, pid: int, iface: "int | None" = None,
                     ep_in: "int | None" = None,
                     ep_out: "int | None" = None, *, probe: bool = True,
-                    probe_timeout: float = _DIAG_PROBE_TIMEOUT) -> 'DiagClient':
+                    probe_timeout: float = _DIAG_PROBE_TIMEOUT,
+                    serial: "str | None" = None,
+                    path: "str | None" = None) -> 'DiagClient':
         """Open DIAG over a raw libusb vendor interface.
 
         For modems that expose DIAG only as bulk USB endpoints with no ttyUSB /
@@ -1406,17 +1532,17 @@ class DiagClient:
         send, verified on recv) — matching :meth:`from_serial`, NOT the no-CRC
         diag_socket_log framing of the TCP/UDP paths.
 
+        ``serial`` selects one unit by iSerial when several share the
+        VID:PID; without it, more than one match is an error, see
+        :func:`find_libusb_device`. ``path`` selects by USB port path
+        (``1-1.2``) for units that also share an iSerial (two MW41TMs).
+
         ``pyusb`` is a lazy import (the ``diagmunge[libusb]`` extra); the
         stdlib-only core is unaffected when it is absent.
         """
-        import usb.core
         import usb.util
 
-        dev = usb.core.find(idVendor=vid, idProduct=pid)
-        if dev is None:
-            raise RuntimeError(
-                f"libusb DIAG device {vid:04x}:{pid:04x} not found "
-                "(is it enumerated / in a DIAG-exposing composition?)")
+        dev = find_libusb_device(vid, pid, serial, path=path)
 
         def _open(cand):
             """Claim ``cand``'s interface and wrap it in a transport.
@@ -1919,11 +2045,13 @@ class DiagClient:
         "continue anyway", which is right for a modem that does not gate.
 
         The 6-byte SPC body convention varies by vendor: Quectel and
-        chipset-vendor reference firmware is ``"000000"`` (six ASCII zeros);
-        Telit LM960A18 is ``"0000"`` (four ASCII zeros, NUL-padded to 6). The
-        Telit form was learned while this sent 0x46, which accepts any body,
-        so it is unverified under 0x41. The string is encoded as ASCII and
-        NUL-padded (or truncated) to exactly 6 bytes.
+        chipset-vendor reference firmware is ``"000000"`` (six ASCII zeros).
+        The Telit LM960A18 (32.01.110) does not implement 0x41: it answers
+        ``DIAG_BAD_CMD_F`` for every body, including ``"0000"`` NUL-padded,
+        raw 4-byte ``"0000"`` and ``"000000"``, one fresh boot per arm
+        . Its NV 82 SEC_CODE ``"0000"`` therefore cannot be checked over
+        DIAG, and this method returns False on it immediately. The string is
+        encoded as ASCII and NUL-padded (or truncated) to exactly 6 bytes.
 
         Returns:
             ``True`` if the modem accepted the SPC (status byte == 1),

@@ -32,8 +32,10 @@ from struct import unpack_from
 from diagmunge import DiagClient, DIAG_LOG_F
 
 # Vendor SPC bodies to try, in order, when --spc auto is requested. The EG25/EC25
-# MDM9607 family gates LOG_CONFIG behind an SPC unlock.
-_SPC_AUTO = ["000000", "0000"]
+# MDM9607 family was reported to gate LOG_CONFIG behind an SPC unlock.
+# The Telit "0000" entry was dropped: the LM960A18 answers DIAG_SPC_F
+# (0x41) with DIAG_BAD_CMD_F for every body.
+_SPC_AUTO = ["000000"]
 
 
 def parse_codes(csv: str) -> list[int]:

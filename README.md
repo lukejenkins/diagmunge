@@ -34,6 +34,38 @@ Re-exported at the top level: `DiagClient`, `Dge1SeqTracker`,
 `parse_dge1_header`, and the `DIAG_*` opcode constants. Internal transport
 classes live in `diagmunge.transport`.
 
+## Downloading a modem's qdb (`diagmunge.diagserv`)
+
+Many modems serve their firmware build's message database (the qdb that turns
+terse F3 debug messages back into text) over DIAG. `diagmunge.diagserv` lists
+and downloads it. It needs the `decode` extra.
+
+```python
+import diagmunge
+from diagmunge.diagserv import SERV_GUARD, NoFileServer, list_files, pull_all
+
+client = diagmunge.DiagClient.from_serial("/dev/ttyUSB0", open_retries=5, guard=SERV_GUARD)
+try:
+    for f in list_files(client).files:          # one request; nothing is opened
+        print(f.guid_file, f.size)
+    for got in pull_all(client, "qdb/", on_progress=lambda done, total, line: print(line)):
+        print(got.path or got.error)             # only whole files are written
+except NoFileServer:
+    print("this modem has no file server")
+finally:
+    client.close()
+```
+
+`SERV_GUARD` allows only the file-transfer requests (and everything the
+read-only guard allows), so nothing else can reach the modem. A modem that
+names a file but serves no bytes of it raises `NothingServed`. The same
+functions back the command line:
+
+```
+python -m diagmunge.diagserv --port /dev/ttyUSB0 --list-only
+python -m diagmunge.diagserv --port /dev/ttyUSB0 --pull-all --out qdb/
+```
+
 ## The munge tools (`diagmunge.munge`)
 
 Offline DIAG format converters, each a self-contained CLI:
@@ -86,7 +118,7 @@ pip install "diagmunge[munge]"
 ```
 
 Each PyPI version is the same code as the GitHub tag of the same number
-(`diagmunge==2026.11.8` is tag `v2026.11.8`). If you only want a tool
+(`diagmunge==2026.11.28` is tag `v2026.11.28`). If you only want a tool
 (`diaggulp`, `diaggpsd`), install the tool; it pulls diagmunge itself.
 
 ## Dependencies

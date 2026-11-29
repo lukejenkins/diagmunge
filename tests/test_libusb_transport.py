@@ -454,3 +454,70 @@ def test_closing_the_transport_reattaches_the_driver():
                          release_fn=release)
     t.close()
     assert dev.calls[-2:] == [("release", 0), ("attach", 0)]
+
+
+# --- an idle bulk-IN timeout must not close the transport on macOS ---
+
+class _IdleThenDataDev(_FakeBulkDev):
+    """Times out ``idle_reads`` times with ``make_timeout()``, then delivers
+    ``payload`` -- an idle modem that speaks only after a quiet spell."""
+
+    def __init__(self, make_timeout, payload, idle_reads=3):
+        super().__init__()
+        self._make_timeout = make_timeout
+        self._payload = payload
+        self._idle = idle_reads
+
+    def read(self, ep, size, timeout=None):
+        if self._idle > 0:
+            self._idle -= 1
+            time.sleep(0.005)
+            raise self._make_timeout()
+        if self._payload is not None:
+            p, self._payload = self._payload, None
+            return p
+        return super().read(ep, size, timeout)
+
+
+def _macos_timeout():
+    # What pyusb's libusb1 backend raises for LIBUSB_ERROR_TIMEOUT (-7) on
+    # macOS: USBTimeoutError, errno mapped through the HOST errno table (60).
+    return usb_core.USBTimeoutError("Operation timed out", -7, 60)
+
+
+def _plain_host_etimedout():
+    import errno as _errno
+    return usb_core.USBError("timed out", None, _errno.ETIMEDOUT)
+
+
+@pytest.mark.parametrize("make_timeout", [_macos_timeout, _plain_host_etimedout],
+                         ids=["USBTimeoutError-errno60", "USBError-host-ETIMEDOUT"])
+def test_an_idle_timeout_is_not_a_closed_transport(make_timeout):
+    """On macOS libusb an idle bulk read raises errno 60, not Linux's 110.
+    Treating it as a hard error ended the reader on the first quiet second,
+    so diag_disarm's quiet window read 'transport closed'."""
+    dev = _IdleThenDataDev(make_timeout, b"\x7e\x7c\x00\x7e")
+    t = _LibusbTransport(dev, iface=3, ep_in=0x84, ep_out=0x02,
+                         read_timeout_ms=50)
+    try:
+        assert _drain(t) == b"\x7e\x7c\x00\x7e"
+    finally:
+        t.close()
+
+
+def test_a_real_bulk_error_still_ends_the_transport():
+    """The timeout carve-out must stay narrow: a non-timeout USBError (a
+    pulled cable) still closes the pipe so the consumer sees EOF."""
+    import os
+
+    def _gone():
+        return usb_core.USBError("No such device", -4, 19)
+
+    dev = _IdleThenDataDev(_gone, None, idle_reads=1)
+    t = _LibusbTransport(dev, iface=3, ep_in=0x84, ep_out=0x02,
+                         read_timeout_ms=50)
+    try:
+        ready, _, _ = select.select([t.fileno()], [], [], 2.0)
+        assert ready and os.read(t.fileno(), 16) == b""
+    finally:
+        t.close()

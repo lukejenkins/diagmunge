@@ -1,6 +1,6 @@
 [project]
 name = "diagmunge"
-version = "2026.11.8.post1"
+version = "2026.11.28"
 description = "Shared Qualcomm DIAG transport core (+ format-munge tools)"
 license = "Apache-2.0"
 requires-python = ">=3.11"
@@ -39,11 +39,11 @@ libusb = ["pyusb"]
 # was verified against. PyPI rejects direct-URL (git+https) deps, and
 # pip compares those by URL string, which made mixed installs unresolvable.
 # Release order: diaggrok must be on PyPI before this package is uploaded.
-decode = ["diaggrok>=2026.11.8"]
+decode = ["diaggrok>=2026.11.28"]
 # The munge CLI tools decode HDLC/DLF via diaggrok (hard functional dep, imported
 # at module top level — but only when a munge tool is invoked, so bare
 # `import diagmunge` stays diaggrok-free).
-munge = ["diaggrok>=2026.11.8"]
+munge = ["diaggrok>=2026.11.28"]
 
 [project.scripts]
 diagmunge-hdlc-to-dlf = "diagmunge.munge.hdlc_to_dlf:main"

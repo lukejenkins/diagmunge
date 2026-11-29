@@ -163,6 +163,84 @@ def _normalize_source(source: DiagSource) -> Tuple[list, bool]:
     return parts, True
 
 
+#: pcap / pcapng magics (the same four + SHB that ``diaggulp`` sniffs). A part
+#: whose DECOMPRESSED head is none of these is a raw DIAG stream, not a pcap.
+_PCAP_HEAD_MAGICS = frozenset((
+    b"\x0a\x0d\x0d\x0a",                      # pcapng SHB
+    b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4",  # pcap us LE / BE
+    b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d",  # pcap ns LE / BE
+))
+
+#: Head window for the non-pcap route. ``detect_format``'s positive ``"hdlc"``
+#: verdict is a density test over exactly 64 KiB, so classifying the head gives
+#: the same answer as the whole stream for that verdict. Mirrors
+#: ``_capture_io._NONPCAP_HEAD_SNIFF_BYTES``.
+_NONPCAP_HEAD_BYTES = 65536
+_NONPCAP_CHUNK_BYTES = 1 << 20
+
+
+def _iter_part_bytes(path: str, chunk: int = _NONPCAP_CHUNK_BYTES) -> Iterator[bytes]:
+    """Stream a part's (zstd-decompressed) bytes. No temp file is written."""
+    with open(path, "rb") as fh:
+        if path.endswith(".zst"):
+            import zstandard  # noqa: PLC0415 - diaggulp already requires it
+            reader = zstandard.ZstdDecompressor().stream_reader(fh)
+            while True:
+                b = reader.read(chunk)
+                if not b:
+                    return
+                yield b
+        else:
+            while True:
+                b = fh.read(chunk)
+                if not b:
+                    return
+                yield b
+
+
+def _part_head(path: str, n: int) -> bytes:
+    buf = bytearray()
+    for b in _iter_part_bytes(path, chunk=n):
+        buf += b
+        if len(buf) >= n:
+            break
+    return bytes(buf[:n])
+
+
+def _is_pcap_part(path: str) -> bool:
+    return _part_head(path, 4) in _PCAP_HEAD_MAGICS
+
+
+def _is_diaggulp_head(head: bytes) -> bool:
+    """diaggulp HDLC signature: a DIAG_LOG_F head with equal length fields
+    (mirrors ``tools/_capture_io._is_diaggulp_bytes``)."""
+    return len(head) >= 6 and head[0:2] == b"\x10\x00" and head[2:4] == head[4:6]
+
+
+def _iter_nonpcap_part(path: str, hdlc_stats) -> Iterator[Tuple[int, int, bytes]]:
+    """Walk one raw-DIAG part (HDLC, diaggulp, flat DLF, QMDL2).
+
+    The HDLC family streams through ``iter_log_records_stream`` with the same
+    ``drop_desync=True`` gate ``tools/_capture_io`` uses, so ``hdlc_stats`` is
+    honoured and memory stays bounded. Other shapes have no streaming twin and
+    go through :func:`diaggrok.dlf.iter_records`, which raises
+    ``UnknownFormatError`` on content it cannot classify.
+    """
+    from diaggrok.dlf import detect_format, iter_records  # noqa: PLC0415
+
+    head = _part_head(path, _NONPCAP_HEAD_BYTES)
+    if _is_diaggulp_head(head) or detect_format(head) == "hdlc":
+        yield from hdlc.iter_log_records_stream(
+            _iter_part_bytes(path),
+            stats=hdlc_stats,
+            crc_census=hdlc_stats is not None,
+            drop_desync=True,
+            flush_tail=True,
+        )
+        return
+    yield from iter_records(b"".join(_iter_part_bytes(path)))
+
+
 def open_diag_source(
     source: DiagSource,
     *,
@@ -173,7 +251,12 @@ def open_diag_source(
     """Yield :class:`Record` for every DIAG LOG record in ``source``.
 
     ``source`` is either a single capture path (legacy — unchanged) or an ordered
-    sequence of part paths (the multi-part pcap master). The parts are chained
+    sequence of part paths (the multi-part pcap master). A single part may also
+    be a raw DIAG stream (raw HDLC, diaggulp, flat DLF, QMDL2; plain or ``.zst``),
+    the containers ``parser_corpus_summary.load_capture`` reads: it is
+    walked directly, with ``wire_ts`` and the locators ``None``. A raw part in a
+    multi-part set raises ``ValueError``. Both cases are decided from a streamed
+    head peek, before any temp file is written. The parts are chained
     into ONE datagram stream *before* framing, so the single DGE1 sequence
     tracker, wire clock, and HDLC residual span the split between part N and
     N+1 — a record straddling that boundary reassembles from both parts.
@@ -199,6 +282,22 @@ def open_diag_source(
     parts, attribute = _normalize_source(source)
     if scratch_dir is None:
         scratch_dir = _default_scratch_dir()
+
+    # Sniff every part's decompressed head BEFORE any temp file is written
+    #: a raw-DIAG part (no wire clock, no datagrams) is walked directly.
+    non_pcap = [p for p in parts if not _is_pcap_part(p)]
+    if non_pcap:
+        if len(parts) > 1:
+            raise ValueError(
+                f"open_diag_source: {non_pcap[0]} is not a pcap/pcapng part, but "
+                f"it is in a {len(parts)}-part multi-part set; a part set is a "
+                f"pcap master, so a raw-DIAG part cannot be chained into it")
+        for ordinal, (log_code, ts64, rec_payload) in enumerate(
+            _iter_nonpcap_part(parts[0], hdlc_stats)
+        ):
+            yield Record(log_code=log_code, log_time=ts64, payload=rec_payload,
+                         wire_ts=None, ordinal=ordinal)
+        return
 
     clock = _WireClock()
     start = _StartLoc()

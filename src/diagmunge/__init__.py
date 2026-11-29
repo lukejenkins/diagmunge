@@ -25,6 +25,7 @@ from .transport import (
     DiagClient,
     Dge1SeqTracker,
     bad_cmd_hint,
+    find_libusb_device,
     parse_dge1_header,
     resync_frame_boundary,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "Dge1SeqTracker",
     "parse_dge1_header",
     "bad_cmd_hint",
+    "find_libusb_device",
     "resync_frame_boundary",
     "DIAG_VERNO_F",
     "DIAG_BAD_CMD_F",
