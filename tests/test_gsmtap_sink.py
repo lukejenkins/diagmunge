@@ -6,8 +6,7 @@ that port — decodes them in real time. This is the "future live/streaming
 path" the gsmtap module docstring anticipates: the same pure ``encode()``
 serves both the batch pcap CLI and this sink unchanged.
 
-Clean-room note: nothing here derives from qcsuper/SCAT source. The only
-wire format asserted is the public Osmocom GSMTAP header (via
+The only wire format asserted is the GSMTAP header (via
 ``GsmtapFrame.to_bytes()``); the kernel supplies the IP/UDP framing for a
 live socket, so — unlike the pcap path — there is NO synthetic
 Ethernet/IPv4/UDP wrapper around the GSMTAP bytes.

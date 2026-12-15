@@ -5,7 +5,8 @@
 * :func:`find_modems` reads Linux sysfs (USB, and PCIe/MHI on the in-kernel
   or an out-of-tree MHI driver) and returns
   :class:`Modem` records with their :class:`Port` list. On macOS it finds the
-  modem the qcseriald-darwin daemon has bridged. It writes nothing. Other
+  modem the qcseriald-darwin daemon has bridged; on Windows, USB modems from
+  their COM ports (:func:`scan_windows`). It writes nothing. Other
   platforms get ``[]``.
 * :func:`probe_port` / :func:`probe_modem` ask each serial port what it is
   (AT, DIAG or NMEA) with read-only requests: ``AT``, the DIAG version request
@@ -50,7 +51,9 @@ from . import at as _at
 
 __all__ = [
     "Port", "Modem", "MODEM_VENDORS", "REFERENCE_VIDS", "MODEM_DRIVERS", "WWAN_ROLES",
-    "find_modems", "scan_usb", "scan_pcie", "scan_bridge", "MHI_UCI_ROLES",
+    "find_modems", "scan_usb", "scan_pcie", "scan_bridge", "scan_windows", "MHI_UCI_ROLES",
+    "QCSERIALD_STATUS_FILE", "QCSERIALD_USER_STATUS_FILE", "qcseriald_status_file",
+    "read_bridge_status",
     "BRIDGE_DIRS", "BRIDGE_PORTS",
     "open_port", "close", "closing", "stuck", "diag_request",
     "probe_port", "probe_modem", "identify", "is_at",
@@ -66,6 +69,7 @@ MODEM_VENDORS = {
     "1410": "Novatel", "0846": "Netgear", "0489": "Foxconn", "105b": "Foxconn",
     "413c": "Dell", "03f0": "HP", "1508": "Fibocom", "2dee": "MeiG",
     "1c9e": "Longcheer", "2020": "Wistron", "0e8d": "MediaTek",
+    "1a8d": "BandLuxe",
 }
 #: Modem vendor IDs shown by the device's own USB manufacturer string: the
 #: chipset vendor's reference designs, which many makers ship unchanged.
@@ -288,9 +292,18 @@ def scan_pcie(sys_root: Path = SYS) -> list[Modem]:
 #: Where the qcseriald-darwin user-space driver publishes its port nodes:
 #: /dev, or ~/dev when SIP keeps it out of /dev.
 BRIDGE_DIRS = (Path("/dev"), Path("~/dev").expanduser())
-#: Its node names (``tty.qcserial-<name>``) → role, in the order shown.
-BRIDGE_PORTS = {"diag": "DIAG", "nmea": "NMEA", "at0": "AT", "at1": "AT"}
+#: Its node names (``tty.qcserial-<name>``) → role, in the order shown. Used only
+#: when the daemon's status file cannot be read; the file lists every port.
+BRIDGE_PORTS = {"diag": "DIAG", "nmea": "NMEA", "at0": "AT", "at1": "AT", "at2": "AT"}
 _BRIDGE_QMI = "tty.qcserial-qmi.sock"
+#: The daemon's status file: state, the bound device and one line per port. Spell
+#: the paths only here; callers import them. A daemon run as root writes the
+#: first; one run as a user (USB access needs no root) writes the second;
+#: ``$QCSERIALD_RUN_DIR`` moves either. Use :func:`qcseriald_status_file` to get
+#: the one a live daemon is writing.
+QCSERIALD_STATUS_FILE = Path("/var/run/qcseriald.status")
+QCSERIALD_USER_STATUS_FILE = (Path("~/Library/Application Support/qcseriald").expanduser()
+                              / "qcseriald.status")
 
 
 def _is_socket(p: Path) -> bool:
@@ -300,42 +313,236 @@ def _is_socket(p: Path) -> bool:
         return False
 
 
-def scan_bridge(dirs=None) -> list[Modem]:
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:          # alive, owned by root
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _status_candidates() -> list[Path]:
+    """Where a daemon may be writing its status file, most specific first."""
+    out = []
+    run = os.environ.get("QCSERIALD_RUN_DIR")
+    if run:
+        out.append(Path(run) / "qcseriald.status")
+    out += [QCSERIALD_USER_STATUS_FILE, QCSERIALD_STATUS_FILE]
+    return out
+
+
+def qcseriald_status_file() -> Path:
+    """The status file of the live qcseriald-darwin daemon on this host.
+
+    Looks in ``$QCSERIALD_RUN_DIR``, then the per-user path, then
+    :data:`QCSERIALD_STATUS_FILE`, and returns the first whose daemon is running
+    (``state=running``, pid alive). With none live it returns
+    :data:`QCSERIALD_STATUS_FILE`, the long-standing spelling.
+    """
+    for cand in _status_candidates():
+        if _parse_bridge_status(cand) is not None:
+            return cand
+    return QCSERIALD_STATUS_FILE
+
+
+def read_bridge_status(path=None) -> dict | None:
+    """The running qcseriald-darwin daemon's status file, parsed, or None.
+
+    With no ``path`` every place a daemon may write it is tried
+    (:func:`qcseriald_status_file`), so a daemon run without root is found too.
+
+    The file (``key=value`` lines) carries ``state=``, ``pid=``, ``device=<vid:pid>
+    serial=<s|-> location=0x<hex>`` and one ``port.<name>=<health> … link=<node>``
+    line per bridged port. Returns ``{"vid_pid", "serial", "location", "ports":
+    {name: link}}``, or None when the file is absent or unreadable, the state is not
+    ``running``, or its ``pid`` is dead (a crashed daemon leaves the file behind).
+    """
+    if path is not None:
+        return _parse_bridge_status(Path(path))
+    for cand in _status_candidates():
+        st = _parse_bridge_status(cand)
+        if st is not None:
+            return st
+    return None
+
+
+def _parse_bridge_status(path: Path) -> dict | None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    top: dict[str, str] = {}
+    device: dict[str, str] = {}
+    port_links: dict[str, str] = {}
+    for line in text.splitlines():
+        fields = dict(f.split("=", 1) for f in line.split() if "=" in f)
+        if not fields:
+            continue
+        first = line.split("=", 1)[0]
+        if first == "device":
+            device = fields
+        elif first.startswith("port."):
+            name = first[len("port."):]
+            if name and fields.get("link"):
+                port_links[name] = fields["link"]
+        else:
+            top.update(fields)
+    if top.get("state") != "running":
+        return None
+    pid = top.get("pid", "")
+    if pid.isdigit() and not _pid_alive(int(pid)):
+        return None
+    try:
+        location = int(device.get("location", "0"), 16)
+    except ValueError:
+        location = 0
+    serial = device.get("serial", "")
+    return {"vid_pid": device.get("device", "").lower(),
+            "serial": "" if serial == "-" else serial,
+            "location": location,
+            "ports": port_links}
+
+
+def _bridge_role(name: str) -> str:
+    """The role of a bridged port, from the name the daemon gave it."""
+    n = name.lower()
+    if n == "diag":
+        return "DIAG"
+    if n == "nmea":
+        return "NMEA"
+    if n.startswith("qmi"):
+        return "QMI"
+    if re.fullmatch(r"at\d*", n):
+        return "AT"
+    return "?"                        # portN: the daemon could not classify it
+
+
+def _bridge_order(name: str) -> tuple:
+    known = list(BRIDGE_PORTS)
+    return (known.index(name) if name in known else len(known), name)
+
+
+def scan_bridge(dirs=None, status_file=None) -> list[Modem]:
     """The modem a running qcseriald-darwin daemon has bridged, if any.
 
     macOS has no kernel driver for these modems' serial functions. The daemon
     claims the USB device and publishes each function as a symlink to a pty
     (``tty.qcserial-diag`` → ``/dev/ttysNNN``) plus a unix socket for QMI. A
     node is used only if its target exists: a dangling link is left behind by a
-    stopped daemon. For each port the first directory in ``dirs`` that has it
-    wins. Reads the filesystem only; needs no privilege.
+    stopped daemon.
+
+    The daemon's status file (:data:`QCSERIALD_STATUS_FILE`) names the device
+    (vid:pid, serial, USB location) and every port it published, ``at2`` and
+    ``portN`` included. When it is readable those are used, and the modem is
+    keyed ``bridge:<vid:pid>:<location>``. Otherwise the fixed names in
+    :data:`BRIDGE_PORTS` are looked up in ``dirs`` (first directory with the
+    node wins) and the modem has no identity. Needs no privilege.
     """
     dirs = [Path(d) for d in (BRIDGE_DIRS if dirs is None else dirs)]
+    status = read_bridge_status(status_file)
     found: list[Port] = []
-    for name, role in BRIDGE_PORTS.items():
-        node = next((d / f"tty.qcserial-{name}" for d in dirs
-                     if (d / f"tty.qcserial-{name}").exists()), None)
-        if node is not None:
-            found.append(Port("tty", str(node), name, "", "qcseriald", role, "name"))
+    if status and status["ports"]:
+        for name in sorted(status["ports"], key=_bridge_order):
+            node = Path(status["ports"][name])
+            role = _bridge_role(name)
+            if role == "QMI" or node.name == _BRIDGE_QMI:
+                continue                  # the socket is found below
+            if node.exists():
+                found.append(Port("tty", str(node), name, "", "qcseriald", role, "name"))
+    if not found:
+        if status and status["ports"]:
+            status = None     # every port it lists is gone: its identity is stale too
+        for name, role in BRIDGE_PORTS.items():
+            node = next((d / f"tty.qcserial-{name}" for d in dirs
+                         if (d / f"tty.qcserial-{name}").exists()), None)
+            if node is not None:
+                found.append(Port("tty", str(node), name, "", "qcseriald", role, "name"))
     sock = next((d / _BRIDGE_QMI for d in dirs if _is_socket(d / _BRIDGE_QMI)), None)
     if sock is not None:
         found.append(Port("socket", str(sock), "qmi", "", "qcseriald", "QMI", "name"))
     if not found:
         return []
-    return [Modem(key="bridge:qcserial", bus="USB", vendor="",
-                  product="USB modem (qcseriald-darwin)", ports=found)]
+    vid_pid = (status or {}).get("vid_pid", "")
+    if vid_pid:
+        key = f"bridge:{vid_pid}:0x{status['location']:08x}"
+        vendor = MODEM_VENDORS.get(vid_pid.split(":")[0], "")
+    else:
+        key, vendor = "bridge:qcserial", ""
+    return [Modem(key=key, bus="USB", vendor=vendor,
+                  product="USB modem (qcseriald-darwin)", vid_pid=vid_pid,
+                  serial=(status or {}).get("serial", ""), ports=found)]
+
+
+# ── discovery (Windows, from COM-port metadata) ──────────────────────────────
+
+#: pyserial's Windows ``location``: hub path, then ``:x.N`` for the USB
+#: interface the port belongs to (from the ``MI_xx`` part of the hardware ID).
+_WIN_LOCATION = re.compile(r"^(?P<hub>[^:]+)(?::x\.(?P<intf>\d+))?$")
+
+
+def _win_comports():
+    from serial.tools import list_ports
+    return list_ports.comports()
+
+
+def scan_windows(comports=None) -> list[Modem]:
+    """USB modems on Windows, from the COM ports a vendor driver created.
+
+    ``comports`` is a list of pyserial ``ListPortInfo`` (default: this host's,
+    read from the Windows device tree, no privilege needed). Ports group into one
+    :class:`Modem` per physical device: the same VID:PID on the same hub path.
+    Many modems share a placeholder USB serial, so the serial alone is not used
+    unless Windows gave no location. Only known modem vendors are kept (there is
+    no driver name to go by). Roles start as ``?``; :func:`probe_modem` sets them.
+    """
+    if comports is None:
+        comports = _win_comports()
+    groups: dict[tuple, Modem] = {}
+    for info in comports:
+        if info.vid is None or info.pid is None:
+            continue
+        vid, pid = f"{info.vid:04x}", f"{info.pid:04x}"
+        if vid not in MODEM_VENDORS and vid not in REFERENCE_VIDS:
+            continue
+        m = _WIN_LOCATION.match(info.location or "")
+        hub = m.group("hub") if m else ""
+        intf = f"{int(m.group('intf')):02d}" if m and m.group("intf") else ""
+        group = (vid, pid, hub) if hub else (vid, pid, "serial", info.serial_number or "")
+        modem = groups.get(group)
+        if modem is None:
+            key = f"usb:{hub}" if hub else f"usb:{vid}:{pid}:{info.serial_number or '?'}"
+            product = re.sub(r"\s*\(COM\d+\)$", "", info.description or "")
+            modem = Modem(key=key, bus="USB",
+                          vendor=MODEM_VENDORS.get(vid) or info.manufacturer or vid,
+                          product=product, vid_pid=f"{vid}:{pid}",
+                          serial=info.serial_number or "")
+            groups[group] = modem
+        modem.ports.append(Port("tty", info.device, intf, "", "", "?", ""))
+    out = list(groups.values())
+    for modem in out:
+        modem.ports.sort(key=lambda p: (p.interface == "", p.interface, p.node or ""))
+    return sorted(out, key=lambda m: m.key)
 
 
 def find_modems(sys_root: Path = SYS) -> list[Modem]:
     """Every modem on this computer. Reads sysfs, or the filesystem, only.
 
     Linux: the USB and PCIe buses from sysfs. macOS: the modem the
-    qcseriald-darwin daemon has bridged (:func:`scan_bridge`). Other platforms
+    qcseriald-darwin daemon has bridged (:func:`scan_bridge`). Windows: USB
+    modems from their COM ports (:func:`scan_windows`). Other platforms
     return ``[]``. A ``sys_root`` other than ``/sys`` is read as a Linux sysfs
     tree on any platform (a test fixture, say).
     """
     if Path(sys_root) == SYS and not sys.platform.startswith("linux"):
-        return scan_bridge() if sys.platform == "darwin" else []
+        if sys.platform == "darwin":
+            return scan_bridge()
+        if sys.platform == "win32":
+            return scan_windows()
+        return []
     return scan_usb(sys_root) + scan_pcie(sys_root)
 
 
@@ -523,6 +730,10 @@ class _OpenSerial:
 
     def fileno(self) -> int:
         return self._ser.fileno()
+
+    def wait_readable(self, timeout: float) -> bool:
+        from .transport import serial_wait_readable
+        return serial_wait_readable(self._ser, timeout)
 
     def read(self, n: int) -> bytes:
         return self._ser.read(n)

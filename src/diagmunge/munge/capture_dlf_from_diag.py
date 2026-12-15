@@ -24,12 +24,11 @@ Example:
 from __future__ import annotations
 
 import argparse
-import select
 import time
 from pathlib import Path
 from struct import unpack_from
 
-from diagmunge import DiagClient, DIAG_LOG_F
+from diagmunge import DiagClient, DIAG_LOG_F, wait_readable
 
 # Vendor SPC bodies to try, in order, when --spc auto is requested. The EG25/EC25
 # MDM9607 family was reported to gate LOG_CONFIG behind an SPC unlock.
@@ -97,9 +96,8 @@ def main() -> int:
         while time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
             try:
-                # Peek at fd with select so we can honor the deadline.
-                ready, _, _ = select.select([diag._transport.fileno()], [], [], min(remaining, 0.5))
-                if not ready:
+                # Wait for data first so we can honor the deadline.
+                if not wait_readable(diag._transport, min(remaining, 0.5)):
                     continue
                 opcode, payload = diag.recv()
             except EOFError:

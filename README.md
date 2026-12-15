@@ -103,8 +103,9 @@ diagmunge-dlf-to-pcap capture.hdlc.zst -o out.pcap
 diagmunge-dlf-to-pcap capture.dlf --log-code 0xB0C0
 ```
 
-The encapsulation is clean-room, built on the public Osmocom GSMTAP and
-Wireshark Exported-PDU header layouts; `tshark` is used only as an output
+The encapsulation is clean-room, built on the GSMTAP protocol and the
+Wireshark Exported-PDU header layout (GSMTAP values confirmed against tshark's
+dissector output, `tests/test_gsmtap_constants_tshark.py`); `tshark` is used only as an output
 oracle in the tests, never as a source.
 
 ## Installation

@@ -19,8 +19,8 @@ Exported-PDU link type and is **not** GSMTAP-expressible, so it cannot
 share this port — :mod:`diagmunge.exported_pdu` stays a file-only path.
 
 Clean-room provenance is inherited from :mod:`diagmunge.gsmtap`: the wire bytes
-are produced solely by that module's public-spec encoder; this file only opens
-a socket and calls ``sendto``. No qcsuper/SCAT source is involved.
+are produced solely by that module's GSMTAP encoder; this file only opens
+a socket and calls ``sendto``.
 """
 from __future__ import annotations
 

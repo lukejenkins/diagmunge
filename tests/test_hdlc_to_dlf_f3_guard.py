@@ -388,7 +388,8 @@ def _names_the_remedy(stderr: str) -> bool:
 
 @needs_corpus_root
 def test_extractor_named_only_when_the_checkout_has_it(tmp_path, monkeypatch):
-    import diaggrok.paths as dp
+    # importorskip, not an import statement: a public install has no diaggrok.paths
+    dp = pytest.importorskip("diaggrok.paths")
     from diagmunge.munge import hdlc_to_dlf as h
 
     (tmp_path / "tools").mkdir()

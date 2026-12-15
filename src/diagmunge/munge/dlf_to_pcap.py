@@ -5,8 +5,8 @@ The public diagmunge front-end for DIAG → pcap (the offline sibling of
 diaggulp's live --pcap-out). Decodes a DIAG/HDLC/DLF capture with diaggrok's
 MIT/Apache-clean parsers and encapsulates GSMTAP-eligible records (LTE RRC/NAS)
 into a classic .pcap on UDP/4729, plus a sibling Exported-PDU .nr.pcap for NR
-signalling (NR RRC/NAS, link type 252). No qcsuper/SCAT source is read — those
-tools are an output oracle only.
+signalling (NR RRC/NAS, link type 252). Wireshark (tshark) is an output oracle
+only.
 
 Usage:
     diagmunge-dlf-to-pcap capture.dlf

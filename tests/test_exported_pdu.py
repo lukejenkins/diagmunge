@@ -3,8 +3,7 @@
 The Exported-PDU tag layout comes from the public ``epan/exported_pdu.h``; the
 NR dissector names from ``tshark -G dissectors``. These tests pin the wire
 format and the NR-RRC channel→dissector mapping so the implementation cannot
-drift from its design. Clean-room: nothing here is derived from
-qcsuper/SCAT source.
+drift from its design.
 
 An optional end-to-end test dissects a produced Exported-PDU pcap with stock
 tshark when it is on PATH (skipped otherwise — CI hosts may lack it).
@@ -65,7 +64,7 @@ class TestNrRrcEncoder:
         ("UL-DCCH", "nr-rrc.ul.dcch"),
         ("PCCH", "nr-rrc.pcch"),
         ("MCCH", "nr-rrc.mcch"),
-        # SCAT's pdu_id map names some records by MESSAGE TYPE, not logical
+        # The pdu_id map names some records by MESSAGE TYPE, not logical
         # channel: pdu_id 9/10 resolve to RRC-RECONF / RRC-RECONF-COMPLETE
         # (v9/v12/v14/v17 maps). These are bare RRCReconfiguration /
         # RRCReconfigurationComplete PDUs and dissect via the stock

@@ -95,6 +95,28 @@ def log_config_reply_matches(opcode: int, body: bytes, operation: int) -> bool:
         return False
     return unpack_from('<3xI', body)[0] == operation
 
+
+_DIAG_EVENT_REPORT_F = 0x60
+
+
+def event_report_ack_matches(opcode: int, body: bytes) -> bool:
+    """Pure predicate: is ``(opcode, body)`` the reply to an EVENT_REPORT_F
+    (0x60) on/off command, and not an unsolicited event report?
+
+    Both share opcode 0x60, so on a port still streaming events the next queued
+    event frame satisfies an opcode-only match and gets recorded as the reply
+    . The two differ in length. The reply body is a zero u16 length
+    (``00 00``); every recorded disarm reply that was not a misbound event frame
+    reads that way (37 of them, across 30 modem models). A report
+    that carries events has that u16 length plus at least one event item, so its
+    body is longer than 2 bytes. Pass this as the ``match=`` predicate to
+    :meth:`DiagClient._send_recv` to drain such frames instead of binding them.
+
+    An empty report (``60 00 00``) looks exactly like the reply and is
+    accepted. It carries nothing, so taking it as the reply loses no event.
+    """
+    return opcode == _DIAG_EVENT_REPORT_F and len(body) <= 2
+
 _DIAG_SUBSYS_GPS = 13
 _CGPS_DIAG_PDAPI_CMD = 0x64
 _CGPS_OEM_CONTROL = 202
@@ -107,12 +129,56 @@ _NV_GNSS_OEM_FEATURE_MASK = 7165
 # Transport abstractions (duck-typed: fileno, read, write)
 # ---------------------------------------------------------------------------
 
+#: How often :func:`serial_wait_readable` checks ``in_waiting`` on a port with
+#: no file descriptor (Windows COM ports). Each wake reads all that is waiting,
+#: so this bounds latency, not throughput.
+SERIAL_POLL_INTERVAL = 0.005
+
+
+def serial_wait_readable(ser, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for bytes on a pyserial port.
+
+    POSIX ports are waited on with ``select()`` on their fd. A port without one
+    (pyserial on Windows: ``select()`` takes sockets only there) is polled
+    through ``in_waiting`` every :data:`SERIAL_POLL_INTERVAL` seconds.
+    """
+    fd = getattr(ser, "fd", None)
+    if isinstance(fd, int) and fd >= 0:
+        ready, _, _ = select.select([fd], [], [], max(timeout, 0))
+        return bool(ready)
+    deadline = time.monotonic() + max(timeout, 0)
+    while True:
+        if ser.in_waiting:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(SERIAL_POLL_INTERVAL, remaining))
+
+
+def wait_readable(transport, timeout: float) -> bool:
+    """True once ``transport`` has bytes to read; False after ``timeout`` seconds.
+
+    Every wait in :class:`DiagClient` goes through here. A transport with its own
+    ``wait_readable(timeout)`` (a serial port, which may have no fd) answers
+    itself; any other is waited on with ``select()`` on its ``fileno()``.
+    """
+    own = getattr(transport, "wait_readable", None)
+    if own is not None:
+        return own(timeout)
+    ready, _, _ = select.select([transport.fileno()], [], [], max(timeout, 0))
+    return bool(ready)
+
+
 class _SerialTransport:
     def __init__(self, ser):
         self._ser = ser
 
     def fileno(self) -> int:
         return self._ser.fd
+
+    def wait_readable(self, timeout: float) -> bool:
+        return serial_wait_readable(self._ser, timeout)
 
     def read(self, n: int) -> bytes:
         return self._ser.read(n)
@@ -1270,6 +1336,15 @@ class _UdpListenTransport:
         # drained) payloads, so we buffer them across read() calls.
         self._ready: "collections.deque[bytes]" = collections.deque()
         self._eof = False
+        # Source latch. A 0.0.0.0 bind hears every DGE1 sender on the
+        # port; two units on one host can each broadcast to it. DGE1 carries no
+        # stream id and the seq tracker cannot separate a second SOURCE whose
+        # seqs run behind (booked as reorders, dropped silently) or ahead
+        # (delivered, splicing two modems' HDLC). Latch the first source IP; drop
+        # and count the rest. IP only: a restarted daemon re-binds a new port.
+        self._source: "str | None" = None
+        self._sources: "list[str]" = []
+        self._foreign = 0
 
     def fileno(self) -> int:
         return self._sock.fileno()
@@ -1284,13 +1359,27 @@ class _UdpListenTransport:
                 return self._ready.popleft()
             if self._eof:
                 raise EOFError("UDP closed")
-            data = self._sock.recv(65536)
+            data, addr = self._sock.recvfrom(65536)
             if not data:
                 # Socket EOF: flush any datagrams still held in the reorder
                 # buffer (in order; unfilled holes are now genuine loss), then
                 # signal EOF once the queue is exhausted.
                 self._eof = True
                 self._ready.extend(self._tracker.flush())
+                continue
+            ip = addr[0] if addr else None
+            if ip is not None and ip not in self._sources:
+                self._sources.append(ip)
+                if self._source is None:
+                    self._source = ip
+                else:
+                    logger.warning(
+                        "DGE1 datagrams from a second source %s (keeping %s): "
+                        "dropped, not merged. Bind --host to the wanted "
+                        "unit's broadcast address to pick it",
+                        ip, self._source)
+            if ip is not None and ip != self._source:
+                self._foreign += 1
                 continue
             parsed = parse_dge1_header(data)
             if parsed is None:
@@ -1300,7 +1389,14 @@ class _UdpListenTransport:
             self._ready.extend(self._tracker.feed(payload, seq, restart))
 
     def gap_report(self) -> dict:
-        return self._tracker.gap_report()
+        r = self._tracker.gap_report()
+        # Datagrams from any source but the latched first one. They are
+        # in no other counter. Any of them means the socket heard >1 sender.
+        r['sources'] = list(self._sources)
+        r['foreign_dropped'] = self._foreign
+        if self._foreign:
+            r['suspect_interleaved'] = True
+        return r
 
     def write(self, data: bytes) -> None:
         pass
@@ -1436,10 +1532,15 @@ class DiagClient:
 
     @classmethod
     def _from_serial_once(cls, port: str, baudrate: int) -> 'DiagClient':
-        import termios
+        try:
+            import termios
+        except ImportError:          # Windows: COM ports only, no raw-fd fallback
+            termios = None
         from serial import Serial, SerialException
 
         def _open_raw_fd() -> 'DiagClient':
+            if termios is None:
+                raise
             # Char device with no usable line discipline. The DIAG HDLC framing
             # is software-side, so a bare raw fd with no termios is correct
             # (mirrors the qfenix MHI fix).
@@ -1478,7 +1579,7 @@ class DiagClient:
             ser.flush()
             ser.reset_input_buffer()
             ser.reset_output_buffer()
-        except (termios.error, OSError) as ferr:
+        except ((termios.error, OSError) if termios else OSError) as ferr:
             # Some MHI char devices (OOT pcie_mhi.ko /dev/mhi_DIAG) tolerate
             # open()+tcsetattr but reject tcdrain() with EINVAL — pyserial's
             # flush() raises termios.error here, which is NOT a SerialException
@@ -1784,10 +1885,7 @@ class DiagClient:
                     # No hard deadline but we still bound select() so a
                     # stop_event set mid-read is honored within ~1 s.
                     select_timeout = 1.0
-                ready, _, _ = select.select(
-                    [self._transport.fileno()], [], [], select_timeout
-                )
-                if not ready:
+                if not wait_readable(self._transport, select_timeout):
                     continue
                 data = self._transport.read(0x10000)
                 if not data:
@@ -1822,8 +1920,7 @@ class DiagClient:
         if self._pend:
             data, self._pend = self._pend, b''
             return data
-        ready, _, _ = select.select([self._transport.fileno()], [], [], timeout)
-        if not ready:
+        if not wait_readable(self._transport, timeout):
             return b''
         data = self._transport.read(0x10000)
         if not data:
@@ -1873,8 +1970,7 @@ class DiagClient:
                 if remaining <= 0:
                     logger.debug(f"Timeout waiting for opcode {opcode:#04x} response")
                     return None
-                ready, _, _ = select.select([self._transport.fileno()], [], [], remaining)
-                if not ready:
+                if not wait_readable(self._transport, remaining):
                     logger.debug(f"Timeout waiting for opcode {opcode:#04x} response")
                     return None
                 try:
@@ -2160,8 +2256,7 @@ class DiagClient:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                ready, _, _ = select.select([self._transport.fileno()], [], [], remaining)
-                if not ready:
+                if not wait_readable(self._transport, remaining):
                     break
                 data = self._transport.read(0x10000)
                 if not data:

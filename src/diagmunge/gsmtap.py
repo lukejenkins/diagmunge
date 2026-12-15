@@ -1,18 +1,19 @@
 """GSMTAP encapsulation of decoded DIAG records.
 
 Wraps a decoded diaggrok record (e.g. an LTE RRC OTA message) into a GSMTAP
-frame so Wireshark's protocol dissectors can decode it. GSMTAP is the
-Osmocom pseudo-link-layer that carries cellular signalling PDUs over UDP
+frame so Wireshark's protocol dissectors can decode it. GSMTAP is a
+pseudo-link-layer that carries cellular signalling PDUs over UDP
 port 4729; Wireshark binds the GSMTAP dissector to that port, which in turn
 hands the inner PDU to the right dissector (lte-rrc, nas-eps, nr-rrc, ...).
 
 Clean-room provenance
 ---------------------
-The 16-byte GSMTAP header layout and the LTE-RRC sub-type constants below are
-taken from the **public Osmocom GSMTAP specification** (``gsmtap.h``). Nothing
-here is derived from the qcsuper or SCAT source — those black-box tools are
-used only as an *output* oracle (diff our pcap against theirs), never as a
-source. This keeps diagmunge's Apache-2.0 licence firewall intact (the same
+The 16-byte GSMTAP header layout and the type / sub-type / ARFCN-flag
+constants below follow the GSMTAP protocol; every v2 value is confirmed
+against Wireshark's dissector output (``tshark -G values`` / ``-G fields`` /
+``-G decodes`` and a round trip of a pcap this module writes through stock
+tshark — tests/test_gsmtap_constants_tshark.py). Wireshark is used only as an
+*output* oracle, never as a source. This keeps diagmunge's Apache-2.0 licence firewall intact (the same
 firewall that keeps scapy (GPL) and pycrate (LGPL) out of the package).
 
 This module is pure: ``encode()`` is a function of a decoded record with no
@@ -35,27 +36,32 @@ from diaggrok.codes import (
     LOG_LTE_RRC_OTA_MSG,
 )
 
-# --- GSMTAP header constants (Osmocom gsmtap.h, public spec) ---------------
+# --- GSMTAP header constants (the GSMTAP protocol) ------------------------
+# Each value is confirmed against tshark's own output by
+# tests/test_gsmtap_constants_tshark.py (value strings, bitmasks, round trip).
 GSMTAP_UDP_PORT = 4729
 GSMTAP_VERSION = 0x02
 GSMTAP_HDR_LEN_WORDS = 4  # header length in 32-bit words = 16 bytes
 
-# arfcn flag bits (Osmocom gsmtap.h): bit 15 marks a PCS-band ARFCN and bit 14
+# arfcn flag bits (tshark -G fields: gsmtap.pcs_band 0x8000, gsmtap.uplink
+# 0x4000, gsmtap.arfcn 0x3fff): bit 15 marks a PCS-band ARFCN and bit 14
 # an uplink PDU; only the low 14 bits (GSMTAP_ARFCN_MASK) carry the channel.
 GSMTAP_ARFCN_F_PCS = 0x8000
 GSMTAP_ARFCN_F_UPLINK = 0x4000
 GSMTAP_ARFCN_MASK = 0x3FFF
 
-GSMTAP_TYPE_LTE_RRC = 0x0D
+GSMTAP_TYPE_LTE_RRC = 0x0D  # tshark -G values: gsmtap.type 13 "LTE RRC"
 
-GSMTAP_TYPE_LTE_NAS = 0x12
-# GSMTAP_TYPE_LTE_NAS sub-types — Osmocom gsmtap.h. The sub-type is only a
+GSMTAP_TYPE_LTE_NAS = 0x12  # tshark -G values: gsmtap.type 18 "LTE NAS"
+# GSMTAP_TYPE_LTE_NAS sub-types: 0 dissects like the stock ``nas-eps_plain``
+# handle and 1 like ``nas-eps`` (round trip, tshark). The sub-type is only a
 # plain-vs-security-protected selector; Wireshark's nas-eps dissector reads the
 # NAS security header out of the PDU bytes itself.
 GSMTAP_LTE_NAS_PLAIN = 0
 GSMTAP_LTE_NAS_SEC_HEADER = 1
 
-# GSMTAP_TYPE_LTE_RRC sub-types (channel) — Osmocom gsmtap.h
+# GSMTAP_TYPE_LTE_RRC sub-types (channel); round trip: sub-type N dissects as
+# the lte-rrc <CHANNEL>-Message named here
 GSMTAP_LTE_RRC_SUB_DL_CCCH = 0
 GSMTAP_LTE_RRC_SUB_DL_DCCH = 1
 GSMTAP_LTE_RRC_SUB_UL_CCCH = 2
@@ -297,21 +303,21 @@ del _nas_code
 
 
 # --- GSMTAPv3 (forward-looking geotag path) ----------------------------
-# GSMTAPv3 is the Osmocom draft that adds a length-prefixed header with a
+# GSMTAPv3 is a draft protocol revision that adds a length-prefixed header with a
 # T16L16V (16-bit tag, 16-bit length, value) metadata area — the mechanism the
 # issue wants for carrying a co-temporal position on each signalling frame. The
 # base-header field order, the ``version``/``hdr_len``-in-32-bit-words layout,
-# and the LTE type constants below are public interface facts (Osmocom
-# ``gsmtap_v3.h``), reproduced the same clean-room way the v2 constants above
-# were — no qcsuper/SCAT source read.
+# and the type constants below follow the published GSMTAPv3 draft protocol
+# description (a document, not code). Unlike the v2 constants they are NOT
+# confirmed by tshark, which has no v3 dissector (see 1. below).
 #
 # ⚠️ PROVISIONAL, and deliberately not the primary output. Two facts, both
 # verified this session, bound what v3 can be today:
 #   1. No shipping Wireshark dissects v3 — tshark 4.4.15 has only
 #      ``gsmtap.version`` + ``gsmtap.version.invalid`` and flags a v3 frame as an
 #      unknown version, so neither the position NOR the inner RRC/NAS PDU
-#      dissects. (Both SCAT and qcsuper still emit plain v2.)
-#   2. Osmocom has NOT assigned a geolocation metadata tag — the
+#      dissects.
+#   2. The draft has NOT assigned a geolocation metadata tag — the
 #      v3 metadata registry is still in flux — so there is no "correct" tag to
 #      encode against.
 # Consequently the position tag below is a diaggrok-private experimental value,
@@ -330,7 +336,7 @@ _V2_TYPE_TO_V3: dict[int, int] = {
     GSMTAP_TYPE_LTE_NAS: GSMTAPV3_TYPE_NAS_EPS,
 }
 
-# Provisional diaggrok geolocation metadata tag (T16L16V). Osmocom has assigned
+# Provisional diaggrok geolocation metadata tag (T16L16V). The draft assigns
 # none; 0xFExx is a private/experimental range unlikely to collide with a future
 # real assignment. Value is 16 bytes, big-endian to match the v2 family:
 #   int32  lat_e7    latitude  x 1e7 degrees   (WGS84)

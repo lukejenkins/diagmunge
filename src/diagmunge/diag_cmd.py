@@ -22,7 +22,7 @@ from dataclasses import dataclass
 # --- Subsystem-dispatch envelope -----------------------------------------
 
 DIAG_SUBSYS_CMD_F: int = 0x4B
-DIAG_SUBSYS_LTE: int = 0x44  # subsystem-dispatch namespace (=68), NOT SCAT's 0x0B
+DIAG_SUBSYS_LTE: int = 0x44  # subsystem-dispatch namespace (=68)
 
 
 def build_subsys_command(subsys_id: int, subsys_cmd: int, payload: bytes = b"") -> bytes:
@@ -44,7 +44,7 @@ def build_subsys_command(subsys_id: int, subsys_cmd: int, payload: bytes = b"") 
 # from F3 ext-msg text: discrete firmware state-transition markers (call drop,
 # RRC state change, RACH outcome, …) carried on the DIAG_EVENT_REPORT_F stream.
 # The on-switch is the generation-stable top-level command 0x60 with a single
-# enable byte — honored MDM9x00 → SDX75, and the primitive qcsuper/SCAT use.
+# enable byte — honored MDM9x00 → SDX75.
 # Unlike the QSH 0x9002 subsystem command it is NOT wrapped in the 0x4B
 # subsystem-dispatch envelope. Per-event narrowing is the separate 0x81/0x82
 # event-mask pair below. The default-on policy still sends only 0x60
@@ -58,9 +58,8 @@ def build_event_report_enable(enable: bool = True) -> bytes:
 
     Layout: ``u8(0x60) + u8(1 if enable else 0)``. Enabling makes the modem
     stream ``0x60`` event-report packets for the capture window; the default
-    (all-events) surface needs no accompanying ``0x82`` mask set. This is the
-    same event on-switch qcsuper/SCAT arm, and it is stable across every
-    DIAG generation. HDLC framing + CRC are added by ``DiagClient``.
+    (all-events) surface needs no accompanying ``0x82`` mask set. This
+    event on-switch is stable across every DIAG generation. HDLC framing + CRC are added by ``DiagClient``.
     """
     return struct.pack("<BB", DIAG_EVENT_REPORT_F, 1 if enable else 0)
 

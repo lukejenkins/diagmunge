@@ -20,10 +20,11 @@ GNSS_BASIC: tuple[int, ...] = (0x1476,)
 #: position (0x1476), the measurement reports behind SKY / RINEX (0x1477,
 #: 0x1480, 0x1886, 0x14DE), the second-band SKY reports (0x1C5F BeiDou B2a,
 #: 0x1C60 Galileo E5a), and the extra codes its JSON stream carries (0x1478
-#: clock, 0x147B SV health, 0x14D8 ME fix, 0x14E1 SV poly). A test pins this
-#: equal to ``diaggpsd.required_codes()`` with every output on.
+#: clock, 0x147B SV health, 0x14E1 SV poly). A test pins this equal to
+#: ``diaggpsd.required_codes()`` with every output on. Not 0x14D8: that
+#: is the thermal log LOG_TEMPERATURE_MONITOR_LOG, not a GNSS fix.
 GNSS_EXTENDED: tuple[int, ...] = (
-    0x1476, 0x1477, 0x1478, 0x147B, 0x1480, 0x14D8, 0x14DE, 0x14E1, 0x1886,
+    0x1476, 0x1477, 0x1478, 0x147B, 0x1480, 0x14DE, 0x14E1, 0x1886,
     0x1C5F, 0x1C60,
 )
 

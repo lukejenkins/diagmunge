@@ -5,14 +5,14 @@
 hdlc_to_dlf.py — convert raw HDLC DIAG stream to DLF record format.
 
 Reads raw HDLC-framed bytes (as produced by diaggulp.py or by
-``diag_mdlog`` on the modem itself) and writes QCSuper-compatible DLF
+``diag_mdlog`` on the modem itself) and writes DLF
 records that apps/diaggpsd/dlf_to_jsonl.py can parse.
 
 The HDLC parse + opcode classification lives in
 ``diaggrok.hdlc.iter_log_records`` so this script and
 ``dlf_to_jsonl.py --format bin`` stay in lockstep.
 
-DLF record format (same as QCSuper):
+DLF record format:
     2B  rec_len (total including header, LE)
     2B  log_code (LE)
     8B  timestamp (DIAG 64-bit, LE)

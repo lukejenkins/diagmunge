@@ -15,9 +15,7 @@ No third-party code is incorporated into diagmunge. The DIAG transport
 core (DiagClient, its serial/raw-fd/TCP/UDP transports, the HDLC framing
 and CRC-16/MCRF4XX implementation, and the DGE1 datagram helpers) is
 first-party: it arms the modem's DIAG log mask itself and pumps raw
-HDLC. It does not import, link, or shell out to other DIAG tooling
-(QCSuper, SCAT, osmo-qcdiag) or to pycrate, so none of their license
-terms attach; the Apache-2.0 grant above covers the whole of diagmunge.
+HDLC. The Apache-2.0 grant above covers the whole of diagmunge.
 
 The measured QSH-trace maskset data in
 src/diagmunge/data/qsh_maskset_measured.json was found by trial and error

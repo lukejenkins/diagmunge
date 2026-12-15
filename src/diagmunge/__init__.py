@@ -28,6 +28,8 @@ from .transport import (
     find_libusb_device,
     parse_dge1_header,
     resync_frame_boundary,
+    serial_wait_readable,
+    wait_readable,
 )
 from .guard import DiagRequestRefused, ReadOnlyGuard
 
@@ -40,6 +42,8 @@ __all__ = [
     "bad_cmd_hint",
     "find_libusb_device",
     "resync_frame_boundary",
+    "wait_readable",
+    "serial_wait_readable",
     "DIAG_VERNO_F",
     "DIAG_BAD_CMD_F",
     "DIAG_LOG_F",

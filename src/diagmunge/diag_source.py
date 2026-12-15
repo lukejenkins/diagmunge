@@ -39,9 +39,35 @@ def _default_scratch_dir() -> str:
 
 def _repo_tools_diaggulp() -> Path:
     """The diaggulp script of a source checkout; only diaggrok.paths knows the
-    checkout root, so this raises ModuleNotFoundError without it."""
-    from diaggrok import paths  # noqa: PLC0415
+    checkout root. Without it (a PyPI install) there is no checkout to fall
+    back to, so the error names the package to install instead."""
+    try:
+        from diaggrok import paths  # noqa: PLC0415 - absent from a decoders-only build
+    except ImportError as exc:
+        raise ModuleNotFoundError(
+            "diagmunge.diag_source needs the diaggulp package for pcap / pcapng "
+            "container I/O (pip install diaggulp)", name="diaggulp") from exc
     return paths._repo_root() / "tools" / "diaggulp.py"
+
+
+def _f3correlate() -> ModuleType:
+    """``diaggrok.f3correlate``, imported on first use by the F3 functions.
+
+    The public diaggrok package ships the decoders only, without f3correlate,
+    so on such an install the F3 functions raise a ModuleNotFoundError that says
+    so, rather than a bare one naming an internal module. The LOG-record
+    functions (:func:`open_diag_source` and friends) never need it.
+    """
+    try:
+        from diaggrok import f3correlate  # noqa: PLC0415 - see module docstring
+    except ImportError as exc:
+        raise ModuleNotFoundError(
+            "diagmunge.diag_source: the F3 functions (open_f3_source, "
+            "iter_packets_from_source) need diaggrok.f3correlate, which this "
+            "diaggrok install does not include. The LOG-record functions "
+            "(open_diag_source, iter_dge1_payloads) work without it.",
+            name="diaggrok.f3correlate") from exc
+    return f3correlate
 
 # ``diaggulp`` supplies the container I/O (``iter_udp_payloads``: pcap / pcapng,
 # optionally .zst). It is imported lazily, at first use, and accepted only if it
@@ -378,7 +404,7 @@ def iter_packets_from_source(
     :func:`~diaggrok.f3correlate.iter_log_packets`. ``source`` accepts the same
     single-path-or-part-set forms as :func:`open_diag_source`.
     """
-    from diaggrok.f3correlate import Packet  # noqa: PLC0415 - see module docstring
+    Packet = _f3correlate().Packet
     want = set(codes)
     for rec in open_diag_source(source, port=port, scratch_dir=scratch_dir):
         if rec.log_code in want and rec.payload:
@@ -476,7 +502,7 @@ def open_f3_source(
     because :func:`iter_f3_samples_stream` holds the trailing residual across the
     chained parts.
     """
-    from diaggrok.f3correlate import iter_f3_samples_stream  # noqa: PLC0415
+    iter_f3_samples_stream = _f3correlate().iter_f3_samples_stream
     clock = _WireClock()
     part = [0]
 

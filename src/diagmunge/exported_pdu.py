@@ -1,8 +1,8 @@
 """Wireshark Exported-PDU encapsulation of decoded DIAG records (NR signaling).
 
 The NR-signaling sibling of :mod:`diagmunge.gsmtap`. 5G NR RRC and NR NAS OTA
-bytes cannot ride plain GSMTAP — the public ``gsmtap.h`` type range ends at
-``GSMTAP_TYPE_GSM_RLP = 0x14`` with no NR type, and stock tshark binds no
+bytes cannot ride plain GSMTAP — the GSMTAP type values tshark knows
+(``tshark -G values``, ``gsmtap.type``) end at 20 "GSM RLP" with no NR type, and stock tshark binds no
 ``gsmtap.type`` to ``nr-rrc`` / ``nas-5gs``. So NR gets a
 second, parallel output framing: a **Wireshark Exported-PDU** record
 (``DLT_WIRESHARK_UPPER_PDU`` = 252) tagged with the stock NR dissector name.
@@ -19,13 +19,13 @@ Clean-room provenance
 ---------------------
 The Exported-PDU tag layout is read from the **public** ``epan/exported_pdu.h``
 constants (facts, not copied code); the NR dissector names are read from
-``tshark -G dissectors``. As with :mod:`diagmunge.gsmtap`, qcsuper / SCAT /
-Wireshark are an **output oracle, never a source** — the encoder does no field
+``tshark -G dissectors``. As with :mod:`diagmunge.gsmtap`, Wireshark is an
+**output oracle, never a source** — the encoder does no field
 decode, it wraps the parser's verbatim OTA PDU and the stock dissector decodes
 it. This keeps diagmunge's Apache-2.0-licence firewall intact (the same firewall
 that keeps scapy (GPL) and pycrate (LGPL) out of the package); the alternative
 ``qcdiag.log.nr_rrc`` framing was rejected partly to avoid reverse-engineering
-qcsuper/SCAT framing.
+another tool's framing.
 
 This module is pure: ``encode()`` is a function of a decoded record with no I/O,
 so the same code serves the batch DIAG-to-pcap CLI and the future
@@ -130,7 +130,7 @@ _NR_RRC_CHANNEL_NAME_TO_DISSECTOR: dict[str, str] = {
     "UL-DCCH": "nr-rrc.ul.dcch",
     "PCCH": "nr-rrc.pcch",
     "MCCH": "nr-rrc.mcch",
-    # SCAT's pdu_id map names two records by MESSAGE TYPE rather than logical
+    # The pdu_id map names two records by MESSAGE TYPE rather than logical
     # channel — pdu_id 9/10 → RRC-RECONF / RRC-RECONF-COMPLETE (the v9/v12/v14/
     # v17 maps in parsers/diag_0xb821.py). The payload is a *bare*
     # RRCReconfiguration / RRCReconfigurationComplete (not a DL-DCCH-Message),

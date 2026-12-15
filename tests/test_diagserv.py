@@ -109,7 +109,17 @@ class FakeModemPort:
     """
 
     def __init__(self, files=None, *, announce=None, serve_empty=(), silent=False,
-                 stall=(), foreign=False):
+                 stall=(), foreign=False, refuse=(), refuse_with=0x13, stale=b"",
+                 refuse_read_from=None):
+        # ``refuse``: record types (or "binding") answered with a DIAG error
+        # reply ``refuse_with`` echoing the request, as a pre-QShrink4 modem
+        # does (an MDM9200 answers FILE_LIST with ``13 80 12 16 08 …``).
+        # ``stale``: bytes the echo carries ahead of the request.
+        self.refuse = set(refuse)
+        # Refuse every READ at or past this offset (a server that stops mid-file).
+        self.refuse_read_from = refuse_read_from
+        self.refuse_with = refuse_with
+        self.stale = stale
         self.files = dict(files or {})
         self.announce = dict(announce or {})
         self.serve_empty = set(serve_empty)
@@ -153,8 +163,17 @@ class FakeModemPort:
         if self.silent:
             return
         if req[0] == 0x4B:
-            return  # this server ignores the binding query
+            if "binding" in self.refuse:
+                self._reply(bytes([self.refuse_with]) + self.stale + req)
+            return  # otherwise this server ignores the binding query
         r = parse_serv_request(req)
+        if (r.record_type == DIAG_SERV_READ and self.refuse_read_from is not None
+                and r.offset >= self.refuse_read_from):
+            self._reply(bytes([0x14]) + req)
+            return
+        if r.record_type in self.refuse:
+            self._reply(bytes([self.refuse_with]) + self.stale + req)
+            return
         if r.record_type == DIAG_SERV_FILE_LIST:
             self._reply(_file_list([(g, self.announce.get(g, len(d)))
                                     for g, d in self.files.items()]))
@@ -213,6 +232,102 @@ def test_a_size_zero_announcement_serves_nothing():
 def test_a_silent_port_is_no_file_server_not_an_empty_list():
     with pytest.raises(NoFileServer, match="no DIAG_SERV response to FILE_LIST"):
         list_files(_client(FakeModemPort(silent=True)), timeout=0.2)
+
+
+# --------------------------------------------------------------------------- #
+# A modem that REFUSES (DIAG error reply echoing the request)
+# --------------------------------------------------------------------------- #
+def _timed(fn):
+    import time
+    t0 = time.monotonic()
+    try:
+        fn()
+    finally:
+        _timed.elapsed = time.monotonic() - t0
+
+
+@pytest.mark.parametrize("err", [0x13, 0x14, 0x15])
+def test_a_refused_file_list_is_no_file_server_at_once_not_a_timeout(err):
+    # The live MDM9200 answer was `13 80 12 16 08 01 00 00 00` within ms; the old
+    # matcher dropped it as noise and reported the same sentence a dead port gets.
+    port = FakeModemPort({GUID_A: QDB_A}, refuse={DIAG_SERV_FILE_LIST}, refuse_with=err)
+    with pytest.raises(NoFileServer, match=f"refused.*0x{err:02x}"):
+        _timed(lambda: list_files(_client(port), timeout=5.0))
+    assert _timed.elapsed < 2.0, "waited for the timeout instead of reading the refusal"
+
+
+def test_a_refusal_with_stale_bytes_ahead_is_not_no_file_server():
+    # The modem parsed <stale><request>. That says nothing about a file
+    # server; a clean retry may succeed, so it must not read as "none here".
+    port = FakeModemPort({GUID_A: QDB_A}, refuse={DIAG_SERV_FILE_LIST}, stale=b"ati\r")
+    with pytest.raises(PullError, match="stale") as ei:
+        _timed(lambda: list_files(_client(port), timeout=5.0))
+    assert not isinstance(ei.value, NoFileServer)
+    assert _timed.elapsed < 2.0
+
+
+def test_enumerate_on_a_refusing_modem_reads_both_refusals_at_once():
+    port = FakeModemPort({GUID_A: QDB_A}, refuse={"binding", DIAG_SERV_FILE_LIST})
+    with pytest.raises(NoFileServer, match="refused"):
+        _timed(lambda: diagserv.enumerate_offering(_client(port), timeout=5.0))
+    assert _timed.elapsed < 2.0, "a refused binding query still waited out its timeout"
+
+
+def test_a_refused_binding_alone_is_an_unreadable_binding_not_an_error():
+    port = FakeModemPort({GUID_A: QDB_A}, refuse={"binding"})
+    offering = diagserv.enumerate_offering(_client(port), timeout=5.0)
+    assert offering.binding is None
+    assert [e.guid for e in offering.file_entries] == [GUID_A]
+
+
+def test_a_refused_open_fails_at_once_and_names_open():
+    port = FakeModemPort({GUID_A: QDB_A}, refuse={DIAG_SERV_OPEN})
+    with pytest.raises(PullError, match="OPEN.*refused") as ei:
+        _timed(lambda: pull_file(_client(port), timeout=5.0))
+    assert not isinstance(ei.value, NoFileServer)
+    assert _timed.elapsed < 2.0
+
+
+def test_a_read_refused_at_offset_0_is_nothing_served_at_once_and_not_retried():
+    # The BG95-M1 (MDM9205) announces one qdb GUID at size 0, OPENs it, then
+    # answers READ at offset 0 with 0x14: the same finding as a 0-byte READ.
+    port = FakeModemPort({GUID_A: QDB_A}, refuse={DIAG_SERV_READ}, refuse_with=0x14)
+    with pytest.raises(NothingServed, match=r"READ.*refused.*0x14") as ei:
+        _timed(lambda: pull_file(_client(port), timeout=5.0, read_retries=4))
+    assert ei.value.guid == "13121110-1514-1716-1819-1a1b1c1d1e1f"
+    assert ei.value.size == len(QDB_A)
+    assert _timed.elapsed < 2.0
+    assert sum(1 for r in port.requests
+               if r[:2] == b"\x80\x12" and parse_serv_request(r).record_type == DIAG_SERV_READ) == 1
+
+
+def test_a_read_refused_mid_file_is_a_pull_error_not_nothing_served():
+    port = FakeModemPort({GUID_A: QDB_A}, refuse_read_from=4000)
+    with pytest.raises(PullError, match=r"READ at offset 0xfa0 refused") as ei:
+        _timed(lambda: pull_file(_client(port), timeout=5.0))
+    assert not isinstance(ei.value, NothingServed)
+    assert _timed.elapsed < 2.0
+
+
+@pytest.mark.parametrize("body,want", [
+    (bytes.fromhex("8012160801000000"), True),           # a reply
+    (bytes.fromhex("138012160801000000"), True),         # bad cmd echoing FILE_LIST
+    (bytes.fromhex("13617469 0d8012160801000000"), True),  # stale-prefixed echo
+    (bytes.fromhex("138013160801000000"), False),        # another subsystem's echo
+    (bytes.fromhex("134b1222020000"), False),            # the binding query's echo
+    (bytes.fromhex("1000") + bytes(12), False),          # a log frame
+])
+def test_is_diag_serv_reply(body, want):
+    assert diagserv.is_diag_serv_reply(body) is want
+
+
+@pytest.mark.parametrize("body,want", [
+    (bytes.fromhex("4b12220200"), True),
+    (bytes.fromhex("134b1222020000"), True),
+    (bytes.fromhex("138012160801000000"), False),
+])
+def test_is_binding_reply(body, want):
+    assert diagserv.is_binding_reply(body) is want
 
 
 # --------------------------------------------------------------------------- #

@@ -82,6 +82,7 @@ from .diag_serv_cmd import (
     parse_serv_request,
 )
 from .guard import DiagRequestRefused, ReadOnlyGuard
+from .transport import bad_cmd_hint
 
 __all__ = [
     "DEFAULT_CHUNK",
@@ -104,6 +105,9 @@ __all__ = [
     "assess_offering",
     "enumerate_offering",
     "check_against",
+    "is_diag_serv_reply",
+    "is_binding_reply",
+    "DIAG_ERROR_OPCODES",
     "main",
 ]
 
@@ -154,15 +158,89 @@ SERV_GUARD = _serv_guard
 
 
 # --------------------------------------------------------------------------- #
+# Replies: an answer, or a refusal
+# --------------------------------------------------------------------------- #
+#: DIAG error replies. Each echoes the request it refuses, opcode first.
+DIAG_ERROR_OPCODES = {
+    0x13: "bad command",
+    0x14: "bad parameters",
+    0x15: "bad length",
+    0x18: "bad mode",
+}
+_SERV_ECHO = bytes([DIAG_SERV_OPCODE, DIAG_SERV_SUBSYSTEM, DIAG_SERV_CMD, DIAG_SERV_VERSION])
+_BINDING_ECHO = DIAG_ID_BINDING_REQUEST[:4]
+
+
+def _is_error_reply(body: bytes) -> bool:
+    return len(body) >= 2 and body[0] in DIAG_ERROR_OPCODES
+
+
+def is_diag_serv_reply(body: bytes) -> bool:
+    """True for a DIAG_SERV response, or a DIAG error reply echoing a DIAG_SERV
+    request.
+
+    A modem without a file server (anything before QShrink4) answers FILE_LIST
+    at once with ``13 80 12 16 08 …``. Treating that as noise made the flow wait
+    out its timeout and report what a dead port would get. The echo may carry
+    stale bytes ahead of the request, so the request header is looked
+    for anywhere in it.
+    """
+    body = bytes(body)
+    if len(body) >= 2 and body[0] == DIAG_SERV_OPCODE and body[1] == DIAG_SERV_SUBSYSTEM:
+        return True
+    return _is_error_reply(body) and _SERV_ECHO in body[1:]
+
+
+def is_binding_reply(body: bytes) -> bool:
+    """True for the diag_id binding reply (``0x4B`` / ``0x12`` / ``0x0222``), or
+    a DIAG error reply echoing the binding query."""
+    body = bytes(body)
+    if (len(body) >= 4 and body[0] == 0x4B and body[1] == DIAG_SERV_SUBSYSTEM
+            and struct.unpack_from("<H", body, 2)[0] == 0x0222):
+        return True
+    return _is_error_reply(body) and _BINDING_ECHO in body[1:]
+
+
+def _raise_if_refused(body: bytes, what: str) -> None:
+    """Raise when ``body`` is a DIAG error reply to ``what``.
+
+    A clean refusal of FILE_LIST is :class:`NoFileServer`, read off the modem's
+    own answer rather than off a timeout. An echo with stale bytes ahead of the
+    request says the modem parsed a different frame, not that it lacks a
+    file server, so it is a plain :class:`PullError`.
+    """
+    if not _is_error_reply(body):
+        return
+    if not _is_clean_echo(body):
+        raise PullError(f"{what} refused ({_error_name(body)}), but "
+                        f"{bad_cmd_hint(DIAG_SERV_OPCODE, bytes(body[1:]))}")
+    if what == "FILE_LIST":
+        raise NoFileServer(f"FILE_LIST refused by the modem ({_error_name(body)}): "
+                           "this modem runs no file server")
+    raise PullError(f"{what} refused by the modem ({_error_name(body)})")
+
+
+def _is_clean_echo(body: bytes) -> bool:
+    """The echo starts with our request, not with stale bytes."""
+    return bytes(body[1:2]) == bytes([DIAG_SERV_OPCODE])
+
+
+def _error_name(body: bytes) -> str:
+    return f"{DIAG_ERROR_OPCODES[body[0]]}, 0x{body[0]:02x}"
+
+
+# --------------------------------------------------------------------------- #
 # Transport seam
 # --------------------------------------------------------------------------- #
 class Transport(Protocol):
     """What the flow needs from a DIAG channel.
 
     ``send`` writes one raw DIAG request (opcode first, unframed).
-    ``recv_diag_serv`` returns the next DIAG_SERV response body (opcode first,
-    CRC removed), skipping unrelated frames, or ``None`` on timeout.
-    ``recv_binding`` does the same for the diag_id binding reply.
+    ``recv_diag_serv`` returns the next frame :func:`is_diag_serv_reply` accepts
+    (opcode first, CRC removed): a DIAG_SERV response, or a DIAG error reply
+    that echoes a DIAG_SERV request. It skips unrelated frames and returns
+    ``None`` on timeout. ``recv_binding`` does the same with
+    :func:`is_binding_reply`.
     """
 
     def send(self, payload: bytes) -> None: ...
@@ -198,15 +276,10 @@ class ClientTransport:
                 return body
 
     def recv_diag_serv(self, timeout: float) -> bytes | None:
-        return self._recv_matching(
-            timeout, lambda b: len(b) >= 2 and b[0] == DIAG_SERV_OPCODE
-            and b[1] == DIAG_SERV_SUBSYSTEM)
+        return self._recv_matching(timeout, is_diag_serv_reply)
 
     def recv_binding(self, timeout: float) -> bytes | None:
-        return self._recv_matching(
-            timeout, lambda b: len(b) >= 4 and b[0] == 0x4B
-            and b[1] == DIAG_SERV_SUBSYSTEM
-            and struct.unpack_from("<H", b, 2)[0] == 0x0222)
+        return self._recv_matching(timeout, is_binding_reply)
 
 
 def _as_transport(channel) -> Transport:
@@ -321,6 +394,7 @@ def _file_list_header(transport: Transport, timeout: float) -> Subsys0x80Header:
     if body is None:
         raise NoFileServer(f"no DIAG_SERV response to FILE_LIST within {timeout}s "
                            "(this modem runs no file server)")
+    _raise_if_refused(body, "FILE_LIST")
     hdr = parse_subsys_v2_header(body)
     if hdr is None:
         raise PullError(f"unparseable DIAG_SERV response to FILE_LIST: {body[:16].hex()}")
@@ -414,7 +488,7 @@ def enumerate_offering(channel, *, timeout: float = DEFAULT_TIMEOUT_S) -> ModemO
     binding = None
     transport.send(build_diag_id_binding_request())
     body = transport.recv_binding(timeout)
-    if body is not None:
+    if body is not None and not _is_error_reply(body):
         binding = parse_qshrink4_binding(body)
     hdr = _file_list_header(transport, timeout)
     return assess_offering(binding, hdr.guid_entries)
@@ -465,6 +539,7 @@ def pull_file(channel, *, chunk: int = DEFAULT_CHUNK,
         body = transport.recv_diag_serv(timeout)
         if body is None:
             raise PullError(f"no DIAG_SERV response to {what} within {timeout}s")
+        _raise_if_refused(body, what)
         hdr = parse_subsys_v2_header(body)
         if hdr is None:
             raise PullError(f"unparseable DIAG_SERV response to {what}: {body[:16].hex()}")
@@ -495,6 +570,15 @@ def pull_file(channel, *, chunk: int = DEFAULT_CHUNK,
                 retried = f" after {read_retries} retries" if read_retries else ""
                 raise PullError(f"no DIAG_SERV READ data at offset 0x{offset_:x} "
                                 f"within {timeout}s{retried}")
+            # A refusal is an answer: re-sending the READ cannot change it. At
+            # offset 0 it is the same finding as a 0-byte READ (NothingServed).
+            if _is_error_reply(body) and offset_ == 0 and _is_clean_echo(body):
+                raise NothingServed(
+                    f"READ at offset 0 refused by the modem ({_error_name(body)}): it "
+                    f"announces {result.guid_file} (size {result.file_size}) but will "
+                    "not serve it; this firmware does not carry the file",
+                    guid=result.guid_file, size=result.file_size)
+            _raise_if_refused(body, f"READ at offset 0x{offset_:x}")
             hdr = parse_subsys_v2_header(body)
             if hdr is None:
                 raise PullError(f"unparseable DIAG_SERV READ response: {body[:16].hex()}")
@@ -655,7 +739,7 @@ def _print_offering(off: ModemOffering) -> None:
             tag = "  <- non-modem PD (pull target)" if _is_extra_pd(e.name) else ""
             print(f"  diag_id {e.diag_id} -> {e.name}{tag}")
     else:
-        print("diag_id binding: UNREADABLE (port did not answer 0x0222)")
+        print("diag_id binding: UNREADABLE (port did not answer or refused 0x0222)")
     print(f"files announced by FILE_LIST: {len(off.file_entries)}")
     for i, e in enumerate(off.file_entries):
         print(f"  [{i}] {e.guid_str()}  size={e.file_size}")

@@ -1,7 +1,8 @@
 """LTE EARFCNs that the 14-bit GSMTAP v2 ``arfcn`` field cannot hold.
 
 GSMTAP's ``arfcn`` is a u16 whose top two bits are flags (``0x8000`` PCS,
-``0x4000`` uplink, Osmocom ``GSMTAP_ARFCN_MASK = 0x3FFF``). The old encoder
+``0x4000`` uplink, ``GSMTAP_ARFCN_MASK = 0x3FFF``; tshark's gsmtap.pcs_band /
+gsmtap.uplink / gsmtap.arfcn bitmasks, test_gsmtap_constants_tshark.py). The old encoder
 passed any EARFCN up to 65535 through, so band 41's 39650 (``0x9AE2``) dissected
 as a *PCS* channel 6882, and zeroed anything above 65535, so every band 66/71
 cell exported as channel 0 with no other trace. Now the header gets 0 for any

@@ -1,8 +1,10 @@
 """Tests for the provisional GSMTAPv3 geotag frame (diagmunge.gsmtap).
 
-GSMTAPv3 base-header layout + type constants are public Osmocom interface
-facts; the geolocation metadata tag is diaggrok-private and PROVISIONAL (no
-Osmocom assignment, no shipping dissector) — these tests pin the wire layout
+GSMTAPv3 base-header layout + type constants follow the published GSMTAPv3
+draft protocol description (a document, not code) and are not confirmed by
+tshark, which has no v3 dissector; the geolocation metadata tag is
+diaggrok-private and PROVISIONAL (no assignment in the draft, no shipping
+dissector) — these tests pin the wire layout
 and the round-trip so the emit seam stays stable while the real v3 metadata
 registry settles.
 """

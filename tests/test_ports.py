@@ -15,6 +15,7 @@ import threading
 import time
 
 import pytest
+from pathlib import Path
 
 serial = pytest.importorskip("serial")
 from serial import serialposix  # noqa: E402
@@ -149,6 +150,16 @@ def test_uci_ports_join_the_wwan_modem_on_the_same_pci_function(sysfs):
     assert ("/dev/mhi_DIAG", "DIAG") in [(p.node, p.role) for p in pcie[0].ports]
 
 
+@pytest.fixture(autouse=True)
+def _no_host_status_file(monkeypatch, tmp_path_factory):
+    """Keep every test off this host's real qcseriald status file."""
+    monkeypatch.setattr(ports, "QCSERIALD_STATUS_FILE",
+                        tmp_path_factory.mktemp("nostatus") / "qcseriald.status")
+    monkeypatch.setattr(ports, "QCSERIALD_USER_STATUS_FILE",
+                        tmp_path_factory.mktemp("nouserstatus") / "qcseriald.status")
+    monkeypatch.delenv("QCSERIALD_RUN_DIR", raising=False)
+
+
 def _bridge_dir(d, names, target):
     d.mkdir(parents=True, exist_ok=True)
     for n in names:
@@ -185,16 +196,20 @@ def test_macos_bridge_first_directory_wins_per_port(tmp_path):
                      str(tmp_path / "home/dev/tty.qcserial-at0")]
 
 
-def test_macos_bridge_qmi_socket(tmp_path):
+def test_macos_bridge_qmi_socket():
+    import shutil
     import socket
-    d = tmp_path / "d"
-    d.mkdir()
+    import tempfile
+    # macOS caps an AF_UNIX path at 104 bytes and pytest's tmp_path under
+    # /private/var/folders/... is longer: bind in a short directory instead.
+    d = Path(tempfile.mkdtemp(prefix="qs", dir="/tmp"))
     s = socket.socket(socket.AF_UNIX)
     try:
         s.bind(str(d / "tty.qcserial-qmi.sock"))
         m = ports.scan_bridge([d])[0]
     finally:
         s.close()
+        shutil.rmtree(d, ignore_errors=True)
     assert [(p.kind, p.role) for p in m.ports] == [("socket", "QMI")]
 
 
@@ -671,3 +686,147 @@ def test_identify_does_not_take_an_error_line_as_firmware(tty, monkeypatch):
                         (True, []) if cmd == "AT" else (False, ["+CME ERROR: 4"]))
     ports.identify(m)
     assert (m.model, m.firmware, m.imei) == ("", "", "")
+
+
+# ── identity and the full port list from qcseriald's status file ───────────
+
+def _status(path, links, state="running", pid=None, device="1a8d:100d",
+            serial="ABC123", location="0x03110000"):
+    lines = [f"pid={pid if pid is not None else os.getpid()}", "written_ms=1",
+             f"state={state}", f"bridges={len(links)}"]
+    if device:
+        lines.append(f"device={device} serial={serial} location={location}")
+    for name, link in links.items():
+        lines.append(f"port.{name}=healthy usb2pty=1 pty2usb=1 rx=0 tx=0 link={link}")
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def _nodes(d, names, tty):
+    _bridge_dir(d, names, tty)
+    return {n: str(d / f"tty.qcserial-{n}") for n in names}
+
+
+def test_bridge_identity_comes_from_the_status_file(tmp_path):
+    tty = tmp_path / "ttys004"
+    tty.write_text("")
+    links = _nodes(tmp_path / "dev", ["at0", "diag", "at1"], tty)
+    st = _status(tmp_path / "qcseriald.status", links)
+    m, = ports.scan_bridge([tmp_path / "dev"], status_file=st)
+    assert m.key == "bridge:1a8d:100d:0x03110000"
+    assert (m.vid_pid, m.serial, m.vendor) == ("1a8d:100d", "ABC123", "BandLuxe")
+    # roles keep the fixed-name order (diag first), whatever order the file used
+    assert [(p.interface, p.role) for p in m.ports] == [
+        ("diag", "DIAG"), ("at0", "AT"), ("at1", "AT")]
+
+
+def test_bridge_status_lists_ports_the_fixed_names_miss(tmp_path):
+    tty = tmp_path / "ttys005"
+    tty.write_text("")
+    links = _nodes(tmp_path / "dev", ["diag", "at0", "at1", "at2", "port3"], tty)
+    st = _status(tmp_path / "s", links, device="05c6:f622")
+    m, = ports.scan_bridge([tmp_path / "dev"], status_file=st)
+    assert [(p.interface, p.role) for p in m.ports] == [
+        ("diag", "DIAG"), ("at0", "AT"), ("at1", "AT"), ("at2", "AT"), ("port3", "?")]
+    assert m.vendor == ""                 # a reference-design VID has no maker name
+
+
+def test_two_bridged_modems_get_different_keys(tmp_path):
+    tty = tmp_path / "ttys006"
+    tty.write_text("")
+    links = _nodes(tmp_path / "dev", ["diag"], tty)
+    a = ports.scan_bridge([tmp_path / "dev"],
+                          status_file=_status(tmp_path / "a", links, location="0x01100000"))
+    b = ports.scan_bridge([tmp_path / "dev"],
+                          status_file=_status(tmp_path / "b", links, location="0x02200000"))
+    assert a[0].key != b[0].key
+
+
+@pytest.mark.parametrize("kw", [{"state": "stopped"}, {"pid": 2 ** 22 + 12345}])
+def test_a_stale_status_file_falls_back_to_fixed_names(tmp_path, kw):
+    tty = tmp_path / "ttys007"
+    tty.write_text("")
+    links = _nodes(tmp_path / "dev", ["diag", "at0"], tty)
+    st = _status(tmp_path / "s", links, **kw)
+    assert ports.read_bridge_status(st) is None
+    m, = ports.scan_bridge([tmp_path / "dev"], status_file=st)
+    assert (m.key, m.vid_pid, m.serial) == ("bridge:qcserial", "", "")
+    assert [p.interface for p in m.ports] == ["diag", "at0"]
+
+
+def test_status_file_whose_ports_are_gone_drops_its_identity(tmp_path):
+    tty = tmp_path / "ttys008"
+    tty.write_text("")
+    _bridge_dir(tmp_path / "dev", ["diag"], tty)
+    st = _status(tmp_path / "s", {"diag": str(tmp_path / "elsewhere/tty.qcserial-diag")})
+    m, = ports.scan_bridge([tmp_path / "dev"], status_file=st)
+    assert m.key == "bridge:qcserial" and m.vid_pid == ""
+
+
+def test_missing_status_file_and_placeholder_serial(tmp_path):
+    assert ports.read_bridge_status(tmp_path / "nope") is None
+    tty = tmp_path / "ttys010"
+    tty.write_text("")
+    links = _nodes(tmp_path / "dev", ["diag"], tty)
+    got = ports.read_bridge_status(_status(tmp_path / "s", links, serial="-"))
+    assert got["serial"] == "" and got["ports"] == links
+
+
+def test_fixed_names_include_at2_without_a_status_file(tmp_path):
+    tty = tmp_path / "ttys011"
+    tty.write_text("")
+    _bridge_dir(tmp_path / "dev", ["diag", "at2"], tty)
+    m, = ports.scan_bridge([tmp_path / "dev"], status_file=tmp_path / "absent")
+    assert [p.interface for p in m.ports] == ["diag", "at2"]
+
+
+
+# ── a daemon run without root keeps its status file per user ────────────────
+
+def _status_6884(path, pid, vid_pid="2c7c:0125", link="/x/dev/tty.qcserial-at0"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"pid={pid}\nstate=running\nselector=*:* serial=-\nbridges=1\n"
+                    f"device={vid_pid} serial=- location=0x01\n"
+                    f"port.at0=healthy usb2pty=1 pty2usb=1 rx=1 tx=1 link={link}\n")
+
+
+def _dead_pid_6884():
+    import subprocess
+    p = subprocess.Popen(["true"])
+    p.wait()
+    return p.pid
+
+
+def test_a_user_run_daemon_is_found_without_the_root_status_file():
+    _status_6884(ports.QCSERIALD_USER_STATUS_FILE, os.getpid())
+    st = ports.read_bridge_status()
+    assert st is not None and st["vid_pid"] == "2c7c:0125"
+    assert ports.qcseriald_status_file() == ports.QCSERIALD_USER_STATUS_FILE
+
+
+def test_the_live_instance_wins_over_a_dead_one_in_either_domain():
+    _status_6884(ports.QCSERIALD_USER_STATUS_FILE, _dead_pid_6884(), vid_pid="2c7c:0125")
+    _status_6884(ports.QCSERIALD_STATUS_FILE, os.getpid(), vid_pid="1a8d:100d")
+    assert ports.read_bridge_status()["vid_pid"] == "1a8d:100d"
+    assert ports.qcseriald_status_file() == ports.QCSERIALD_STATUS_FILE
+
+
+def test_qcseriald_run_dir_is_looked_at_first(tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    _status_6884(run / "qcseriald.status", os.getpid(), vid_pid="2c7c:0700")
+    _status_6884(ports.QCSERIALD_STATUS_FILE, os.getpid(), vid_pid="1a8d:100d")
+    monkeypatch.setenv("QCSERIALD_RUN_DIR", str(run))
+    assert ports.read_bridge_status()["vid_pid"] == "2c7c:0700"
+    assert ports.qcseriald_status_file() == run / "qcseriald.status"
+
+
+def test_with_no_live_instance_the_status_path_is_the_root_one():
+    """Unchanged answer for a host with no daemon: callers that print or open
+    the path get the long-standing /var/run spelling, not a per-user guess."""
+    assert ports.qcseriald_status_file() == ports.QCSERIALD_STATUS_FILE
+    assert ports.read_bridge_status() is None
+
+
+def test_an_explicit_path_is_still_read_alone(tmp_path):
+    _status_6884(ports.QCSERIALD_USER_STATUS_FILE, os.getpid())
+    assert ports.read_bridge_status(tmp_path / "absent.status") is None
