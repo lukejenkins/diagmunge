@@ -1,6 +1,6 @@
 [project]
 name = "diagmunge"
-version = "2026.11.28"
+version = "2026.12.14"
 description = "Shared Qualcomm DIAG transport core (+ format-munge tools)"
 license = "Apache-2.0"
 requires-python = ">=3.11"
