@@ -286,6 +286,33 @@ _DIAG_PROBE_TIMEOUT = 2.0
 # wedged) and ENOTCONN (endpoint dropped). An idle pause clears both, so
 # DiagClient.from_serial(open_retries=N) waits and retries on these alone.
 TRANSIENT_OPEN_ERRNOS = frozenset({errno.EIO, errno.ENOTCONN})
+
+
+class PortBusyError(OSError):
+    """Another program holds the lock on this serial port (``errno`` is EBUSY)."""
+
+    def __init__(self, port: str):
+        super().__init__(errno.EBUSY, f"{port} is locked by another program; "
+                                      "stop that program or choose another port")
+
+
+def lock_port(fd: int, port: str, *, shared: bool = False) -> None:
+    """``flock`` an open port, or raise :class:`PortBusyError`. Never waits.
+
+    Call it before changing any line setting: the port may be in use by a
+    program that set its own speed. ``shared`` lets other shared holders in and
+    still refuses a port that is locked exclusively. Closing ``fd`` releases it.
+    A platform or device without ``flock`` is used unlocked.
+    """
+    try:
+        import fcntl
+    except ImportError:              # Windows opens every COM port exclusively
+        return
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            raise PortBusyError(port) from exc
 # libusb reports a timed-out bulk transfer as LIBUSB_ERROR_TIMEOUT (-7). pyusb
 # raises it as USBTimeoutError with the errno mapped through the HOST's errno
 # table: 110 on Linux, 60 on macOS. Matching only 110 ended the reader on the
@@ -1514,6 +1541,10 @@ class DiagClient:
         ``n`` waits ``retry_backoff_s * n`` seconds first. Any other error is
         raised at once, and the last transient one after the retries run out.
         ``guard`` is set on the new client (see :attr:`guard`).
+
+        The port is locked with ``flock`` while it is open. One that another
+        program has locked raises :class:`PortBusyError`, with its line settings
+        and its pending input left alone.
         """
         attempt = 0
         while True:
@@ -1546,6 +1577,12 @@ class DiagClient:
             # (mirrors the qfenix MHI fix).
             import os
             fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            # A lock held elsewhere fails pyserial's open too, and lands here.
+            try:
+                lock_port(fd, port)
+            except PortBusyError:
+                os.close(fd)
+                raise
             try:
                 attrs = termios.tcgetattr(fd)
                 attrs[0] = 0  # iflag

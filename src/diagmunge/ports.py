@@ -574,12 +574,19 @@ _LINELESS = None
 
 
 def _lineless_class():
-    """``serial.Serial`` that skips an EPIPE from the DTR/RTS ioctl (built on first use)."""
+    """``serial.Serial`` that skips an EPIPE from the DTR/RTS ioctl and refuses a port
+    another program has locked (built on first use)."""
     global _LINELESS
     if _LINELESS is None:
         import serial
+        from .transport import lock_port
 
         class LinelessSerial(serial.Serial):
+            def _reconfigure_port(self, *args, **kwargs):
+                if getattr(self, "fd", None) is not None:       # no fd on Windows
+                    lock_port(self.fd, self._port, shared=True)
+                super()._reconfigure_port(*args, **kwargs)
+
             def _update_dtr_state(self):
                 try:
                     super()._update_dtr_state()
@@ -597,12 +604,13 @@ def _lineless_class():
 
 def open_port(node: str, timeout: float = 0.2, baud: int = 115200):
     """Open a modem tty with pyserial. Raises ``serial.SerialException`` while a
-    detached :func:`close` of the same node is still running."""
+    detached :func:`close` of the same node is still running, and
+    :class:`~diagmunge.transport.PortBusyError` if another program has locked it."""
     import serial
     if closing(node):
         raise serial.SerialException(
             f"{node} is still closing (it did not read what was sent); try again in 30 s")
-    return _lineless_class()(node, baud, timeout=timeout, write_timeout=2, exclusive=False)
+    return _lineless_class()(node, baud, timeout=timeout, write_timeout=2)
 
 
 TIOCGSERIAL = 0x541E

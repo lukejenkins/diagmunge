@@ -9,6 +9,7 @@ import os
 import shutil
 import struct
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -197,6 +198,9 @@ def test_no_gnss_anchor_says_the_clock_is_synthetic(tmp_path, capsys):
 
 
 class _StubCal:
+    rollover_cycles = 0
+    rollover_suspect = False
+
     def __init__(self, calibrated, anchors=0, reject_reason=None):
         self.is_calibrated = calibrated
         self.num_anchors = anchors
@@ -223,6 +227,23 @@ def test_rejected_anchors_name_the_reject_reason(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "3 GNSS anchor(s) rejected: drift out of range" in err
     assert "synthetic" in err
+
+
+def test_a_rolled_gps_week_is_named_and_the_era_hint_is_passed_on(tmp_path, monkeypatch, capsys):
+    calls, hint = [], datetime(2030, 1, 1)
+
+    def build(recs, **kw):
+        calls.append(kw)
+        cal = _StubCal(True, anchors=150)
+        cal.rollover_suspect, cal.rollover_cycles = not kw, len(kw)
+        return cal
+    monkeypatch.setattr(dlf_to_pcap, "build_calibrator", build)
+    cap, out = _one_frame_capture(tmp_path), str(tmp_path / "o.pcap")
+    assert dlf_to_pcap.main([str(cap), "-o", out]) == 0
+    assert "rollover suspected" in capsys.readouterr().err
+    assert dlf_to_pcap.main([str(cap), "-o", out, "--era-hint", hint.date().isoformat()]) == 0
+    assert "rollover corrected" in capsys.readouterr().err
+    assert [k.get("era_hint") for k in calls] == [None, hint]
 
 
 def test_explicit_synthetic_time_prints_no_note(tmp_path, capsys):

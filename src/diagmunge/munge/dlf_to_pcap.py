@@ -20,6 +20,7 @@ import bz2
 import gzip
 import lzma
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import diaggrok
@@ -34,6 +35,10 @@ try:
     from diaggrok.ts64_cal import build_calibrator
 except ImportError:
     build_calibrator = None
+try:
+    from diaggrok.ts64_cal import rollover_note
+except ImportError:                     # a diaggrok older than the rollover check
+    rollover_note = None
 
 _FRAME_STEP_S = 0.001  # 1 ms between successive synthetic-timestamp frames
 
@@ -315,6 +320,9 @@ def main(argv=None) -> int:
     ap.add_argument("--synthetic-time", action="store_true",
                     help="force synthetic monotonic frame timestamps; skip the "
                          "GNSS ts64->UTC calibration")
+    ap.add_argument("--era-hint", type=datetime.fromisoformat, metavar="DATE",
+                    help="a date near the capture's (YYYY-MM-DD), to correct a modem "
+                         "whose GPS dates are 1024 weeks early")
     args = ap.parse_args(argv)
 
     cap = Path(args.capture)
@@ -362,10 +370,14 @@ def main(argv=None) -> int:
                 print("dlf_to_pcap: this diaggrok has no ts64_cal; frame "
                       "timestamps are synthetic", file=sys.stderr)
             else:
-                calibrator = build_calibrator(_records())
+                # Passed only when given, so an older diaggrok still works.
+                hint = {"era_hint": args.era_hint} if args.era_hint else {}
+                calibrator = build_calibrator(_records(), **hint)
                 note = _uncalibrated_note(calibrator)
                 if note:
                     print(note, file=sys.stderr)
+                elif rollover_note is not None and (note := rollover_note(calibrator)):
+                    print(f"dlf_to_pcap: {note}", file=sys.stderr)
 
         writer, nr_writer, files, nr_path = _open_outputs(out)
     except (UnsupportedFormatError, UnknownFormatError) as exc:

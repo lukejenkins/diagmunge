@@ -134,6 +134,10 @@ extras cover the lazy integrations:
 | `diagmunge[decode]` | `diaggrok` | `DiagClient.wait_for_log_codes()` |
 | `diagmunge[munge]` | `diaggrok` | the `diagmunge.munge` CLI tools |
 
+A serial port is locked with `flock` while it is open. If another program has
+locked it, `from_serial()` and `ports.open_port()` raise `PortBusyError` and leave
+its line settings and pending input alone.
+
 `import diagmunge` never requires any of them; all are imported lazily
 at their call sites. The `decode` and `munge` extras pull `diaggrok` from
 PyPI, at least the release this diagmunge was tested against.

@@ -144,3 +144,284 @@ def test_at_never_imports_pyserial():
     names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     names |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
     assert "serial" not in names
+
+
+# ── radio_cycle: the one function here that changes modem state ──────
+
+class Radio:
+    """A command runner with a radio in it: ``AT+CFUN?`` reads it, ``AT+CFUN=n`` sets it.
+
+    ``refuse`` commands answer ERROR and change nothing, ``error_then_ok`` ones
+    answer ERROR the first time only, ``ignore`` ones answer OK and change
+    nothing, ``gone`` ones raise as a port that went away does.
+    """
+
+    def __init__(self, cfun="1", refuse=(), error_then_ok=(), ignore=(), gone=()):
+        self.cfun, self.refuse, self.ignore, self.gone = cfun, refuse, ignore, gone
+        self.once = list(error_then_ok)
+        self.sent: list[str] = []
+        self.timeouts: dict[str, float] = {}
+        self.waits: list[tuple[float, str]] = []     # (seconds, the radio state then)
+
+    def __call__(self, ser, cmd, timeout=3.0):
+        self.sent.append(cmd)
+        self.timeouts[cmd] = timeout
+        if cmd in self.gone:
+            raise OSError("port went away")
+        if cmd == "AT+CFUN?":
+            return (True, [f"+CFUN: {self.cfun}"]) if self.cfun else (False, ["(no answer)"])
+        if cmd in self.once:
+            self.once.remove(cmd)
+            return False, ["ERROR"]
+        if cmd in self.refuse:
+            return False, ["ERROR"]
+        if cmd not in self.ignore:
+            self.cfun = cmd.split("=")[1]
+        return True, []
+
+    def sleep(self, s):
+        self.waits.append((s, self.cfun))
+
+    def cycle(self, **kw):
+        return at.radio_cycle(None, run=self, sleep=self.sleep, **kw)
+
+
+def test_radio_cycle_reads_turns_off_waits_and_puts_the_radio_back():
+    r = Radio()
+    res = r.cycle()
+    assert r.sent == ["AT+CFUN?", "AT+CFUN=4", "AT+CFUN=1", "AT+CFUN?"]
+    assert sum(s for s, _ in r.waits) == 10 and {c for _, c in r.waits} == {"4"}
+    assert res["ok"] and res["found"] == res["after"] == "1" and res["fix"] == ""
+    assert "back on" in res["message"]
+    # every command and its reply, in order, for the caller to log
+    assert res["steps"] == [
+        {"cmd": "AT+CFUN?", "ok": True, "lines": ["+CFUN: 1"]},
+        {"cmd": "AT+CFUN=4", "ok": True, "lines": []},
+        {"cmd": "AT+CFUN=1", "ok": True, "lines": []},
+        {"cmd": "AT+CFUN?", "ok": True, "lines": ["+CFUN: 1"]}]
+
+
+def test_radio_cycle_gives_the_set_forms_longer_than_a_read_and_never_a_second_argument():
+    r = Radio()
+    r.cycle()
+    assert r.timeouts["AT+CFUN=4"] == r.timeouts["AT+CFUN=1"] == at.RADIO_SET_TIMEOUT_S > 3.0
+    assert not any("," in cmd for cmd in r.sent)      # AT+CFUN=1,1 reboots a whole device
+
+
+def test_radio_cycle_over_a_port_with_the_default_command():
+    p = FakePort({"AT+CFUN?": "+CFUN: 1\r\nOK", "AT+CFUN=4": "OK", "AT+CFUN=1": "OK"})
+    res = at.radio_cycle(p, wait_s=3, sleep=lambda s: None)
+    assert p.sent == ["AT+CFUN?", "AT+CFUN=4", "AT+CFUN=1", "AT+CFUN?"] and res["ok"]
+
+
+def test_radio_cycle_waits_as_long_as_asked_and_says_how_long_is_left():
+    r, seen = Radio(), []
+    r.cycle(wait_s=2.5, on_progress=seen.append)
+    assert sum(s for s, _ in r.waits) == 2.5
+    assert all(isinstance(x, str) and x for x in seen)
+    assert any("AT+CFUN=4" in x for x in seen) and any("AT+CFUN=1" in x for x in seen)
+    assert sum("back on in" in x for x in seen) == len(r.waits)
+    # a countdown: what is left, rounded up to a whole second
+    assert [x.rsplit(" in ", 1)[1] for x in seen if "back on in" in x] == ["3 s", "2 s", "1 s"]
+
+
+@pytest.mark.parametrize("cfun", ["4", "0", "7"])
+def test_radio_cycle_changes_nothing_when_the_radio_is_not_on(cfun):
+    r = Radio(cfun)
+    res = r.cycle()
+    assert r.sent == ["AT+CFUN?"] and r.waits == []
+    assert not res["ok"] and res["found"] == cfun and res["fix"] == ""
+    assert "nothing was changed" in res["message"] and f"+CFUN: {cfun}" in res["message"]
+
+
+def test_radio_cycle_changes_nothing_when_the_modem_does_not_say_its_state():
+    r = Radio("")
+    res = r.cycle()
+    assert r.sent == ["AT+CFUN?"] and r.waits == []
+    assert not res["ok"] and res["found"] is None and "nothing was changed" in res["message"]
+
+
+def test_radio_cycle_changes_nothing_when_the_modem_says_error_to_the_read():
+    class NoRead(Radio):
+        def __call__(self, ser, cmd, timeout=3.0):
+            self.sent.append(cmd)
+            return False, ["ERROR"]
+    r = NoRead()
+    res = r.cycle()
+    assert r.sent == ["AT+CFUN?"] and r.waits == [] and res["found"] is None
+    assert "answered AT+CFUN? with ERROR" in res["message"]
+    assert "nothing was changed" in res["message"]
+
+
+def test_a_line_the_modem_sends_by_itself_before_the_state_is_read_past():
+    # Turning the radio off makes a modem report its registration, unasked.
+    class Chatty(Radio):
+        def __call__(self, ser, cmd, timeout=3.0):
+            ok, lines = super().__call__(ser, cmd, timeout)
+            return (ok, ["+CEREG: 0"] + lines) if cmd == "AT+CFUN?" else (ok, lines)
+    r = Chatty()
+    res = r.cycle()
+    assert r.sent == ["AT+CFUN?", "AT+CFUN=4", "AT+CFUN=1", "AT+CFUN?"]
+    assert res["ok"] and res["found"] == res["after"] == "1" and res["fix"] == ""
+
+
+@pytest.mark.parametrize("wait_s", [None, "ten", -5, float("nan"), float("inf")])
+def test_a_wait_that_is_not_a_time_is_refused_before_anything_is_sent(wait_s):
+    r = Radio()
+    with pytest.raises(ValueError, match="wait_s"):
+        r.cycle(wait_s=wait_s)
+    assert r.sent == [] and r.cfun == "1"
+
+
+def test_a_wait_given_as_text_is_read_as_a_number():
+    r = Radio()
+    res = r.cycle(wait_s="2")
+    assert sum(s for s, _ in r.waits) == 2 and res["ok"]
+    assert "off for 2 s" in res["message"]
+
+
+def test_a_refused_off_command_is_said_and_nothing_more_is_set():
+    r = Radio(refuse=("AT+CFUN=4",))
+    res = r.cycle()
+    assert r.sent == ["AT+CFUN?", "AT+CFUN=4", "AT+CFUN?"]     # one read to be sure it is on
+    assert r.waits == [] and not res["ok"] and res["after"] == "1" and res["fix"] == ""
+    assert "not turned off" in res["message"] and "ERROR" in res["message"]
+
+
+def test_an_off_command_that_said_error_but_took_effect_is_still_put_back():
+    class Liar(Radio):
+        def __call__(self, ser, cmd, timeout=3.0):
+            ok, lines = super().__call__(ser, cmd, timeout)
+            return (False, ["ERROR"]) if cmd == "AT+CFUN=4" else (ok, lines)
+    r = Liar()
+    res = r.cycle()
+    assert r.sent == ["AT+CFUN?", "AT+CFUN=4", "AT+CFUN?", "AT+CFUN=1", "AT+CFUN?"]
+    assert r.cfun == "1" and res["after"] == "1" and res["fix"] == "" and not res["ok"]
+
+
+def test_the_radio_is_put_back_when_the_off_command_raises():
+    class Once(Radio):
+        def __call__(self, ser, cmd, timeout=3.0):
+            if cmd == "AT+CFUN=4" and cmd not in self.sent:
+                self.sent.append(cmd)
+                self.cfun = "4"                # it reached the modem; the reply did not
+                raise OSError("read failed")
+            return super().__call__(ser, cmd, timeout)
+    r = Once()
+    res = r.cycle()                            # returned, not raised: the caller logs it
+    assert r.sent == ["AT+CFUN?", "AT+CFUN=4", "AT+CFUN=1", "AT+CFUN?"]
+    assert r.cfun == "1" and not res["ok"] and res["fix"] == ""
+    assert "read failed" in res["message"]
+    assert [s["cmd"] for s in res["steps"]] == r.sent
+    assert res["steps"][1]["ok"] is False and "read failed" in res["steps"][1]["lines"][0]
+
+
+def test_the_radio_is_put_back_when_the_wait_fails():
+    r = Radio()
+
+    def broken(s):
+        raise RuntimeError("timer broke")
+    res = at.radio_cycle(None, run=r, sleep=broken)
+    assert r.sent == ["AT+CFUN?", "AT+CFUN=4", "AT+CFUN=1", "AT+CFUN?"]
+    assert r.cfun == "1" and not res["ok"] and res["fix"] == ""
+    assert "timer broke" in res["message"] and "back on" in res["message"]
+
+
+def test_the_radio_is_put_back_when_the_wait_is_interrupted():
+    r = Radio()
+
+    def interrupted(s):
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        at.radio_cycle(None, run=r, sleep=interrupted)
+    assert r.sent == ["AT+CFUN?", "AT+CFUN=4", "AT+CFUN=1", "AT+CFUN?"] and r.cfun == "1"
+
+
+def test_the_radio_is_put_back_when_the_off_command_is_interrupted():
+    class Once(Radio):
+        def __call__(self, ser, cmd, timeout=3.0):
+            if cmd == "AT+CFUN=4" and cmd not in self.sent:
+                self.sent.append(cmd)
+                self.cfun = "4"                # it reached the modem; then Ctrl-C
+                raise KeyboardInterrupt
+            return super().__call__(ser, cmd, timeout)
+    r = Once()
+    with pytest.raises(KeyboardInterrupt):
+        r.cycle()
+    assert r.sent[:2] == ["AT+CFUN?", "AT+CFUN=4"] and r.sent[-2:] == ["AT+CFUN=1", "AT+CFUN?"]
+    assert r.cfun == "1" and r.waits == []
+
+
+@pytest.mark.parametrize("only", ["", "back on in", "turning the radio back on"])
+def test_a_progress_callback_that_raises_never_stops_the_put_back(only):
+    r = Radio()
+
+    def broken(line):
+        if only in line:
+            raise RuntimeError("the screen went away")
+    res = r.cycle(on_progress=broken)
+    assert r.sent == ["AT+CFUN?", "AT+CFUN=4", "AT+CFUN=1", "AT+CFUN?"]
+    assert sum(s for s, _ in r.waits) == 10        # and it does not cut the wait short
+    assert r.cfun == "1" and res["ok"] and res["fix"] == ""
+
+
+def test_a_restore_that_says_error_once_is_tried_again():
+    r = Radio(error_then_ok=("AT+CFUN=1",))
+    res = r.cycle()
+    assert r.sent == ["AT+CFUN?", "AT+CFUN=4", "AT+CFUN=1", "AT+CFUN?", "AT+CFUN=1", "AT+CFUN?"]
+    assert r.cfun == "1" and res["ok"] and res["fix"] == ""
+
+
+@pytest.mark.parametrize("how", ["refuse", "ignore", "gone"])
+def test_a_failed_restore_says_so_with_the_command_to_type(how):
+    r = Radio(**{how: ("AT+CFUN=1",)})
+    res = r.cycle()                            # never raises: the caller must hear this
+    assert r.sent.count("AT+CFUN=1") == 2 and r.cfun == "4"
+    assert not res["ok"] and res["after"] == "4" and res["fix"] == "AT+CFUN=1"
+    assert "not turned back on: type AT+CFUN=1 on the AT port" in res["message"]
+    assert "the modem says +CFUN: 4" in res["message"]
+    assert [s["cmd"] for s in res["steps"]] == r.sent
+
+
+def test_a_port_that_goes_away_after_the_off_command_is_a_failed_restore():
+    class Unplugged(Radio):
+        def __call__(self, ser, cmd, timeout=3.0):
+            if "AT+CFUN=4" in self.sent:
+                self.sent.append(cmd)
+                raise OSError("device disconnected")
+            return super().__call__(ser, cmd, timeout)
+    r = Unplugged()
+    res = r.cycle()
+    assert not res["ok"] and res["after"] is None and res["fix"] == "AT+CFUN=1"
+    assert "type AT+CFUN=1" in res["message"]
+    assert "the AT port failed: device disconnected" in res["message"]
+    assert all("device disconnected" in s["lines"][0] for s in res["steps"][2:])
+
+
+# The table is keyed on the model a modem reports (AT+CGMM), not on its maker:
+# one maker's USB vendor ID covers a gateway this works on and battery hotspots
+# that drop into a charge-only low-power state on any AT+CFUN set form.
+
+def test_the_tested_table_holds_the_fx2000_only():
+    assert list(at.RADIO_CYCLE_TESTED) == ["FX2000-3"]
+
+
+@pytest.mark.parametrize("vendor,model", [
+    ("Novatel", "FX2000-3"), ("Novatel Wireless", "FX2000-3"), ("", "FX2000-3"),
+    ("Novatel", "fx2000-3"), ("Novatel", " FX2000 3 "), ("Novatel", "FX2000_3"),
+    ("Inseego", "Inseego FX2000-3"), ("Novatel Wireless", "NOVATEL_WIRELESS_FX2000-3"),
+])
+def test_radio_cycle_is_offered_for_the_tested_model(vendor, model):
+    assert at.radio_cycle_supported(vendor, model)
+
+
+@pytest.mark.parametrize("vendor,model", [
+    ("Novatel", "M2100"), ("Novatel", "M2000B"), ("Novatel", "MIFI8800L"),   # battery hotspots
+    ("Netgear", "AC791L"),          # CFUN 4 then 1 can leave its stack parked
+    ("Novatel", "FX3100"), ("Novatel", "FX2000-33"), ("Novatel", "XFX2000-3"),
+    ("Novatel", "FX2000"),          # a USB product string, not what AT+CGMM answers
+    ("Novatel", ""), ("FX2000-3", ""), ("", ""), ("Novatel", None),
+    ("Sierra Wireless", "EM7455"), ("Quectel", "RM520N-GL"), ("Telit", "FN980"),
+])
+def test_radio_cycle_is_not_offered_for_anything_else(vendor, model):
+    assert not at.radio_cycle_supported(vendor, model)

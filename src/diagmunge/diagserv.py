@@ -82,7 +82,7 @@ from .diag_serv_cmd import (
     parse_serv_request,
 )
 from .guard import DiagRequestRefused, ReadOnlyGuard
-from .transport import bad_cmd_hint
+from .transport import PortBusyError, bad_cmd_hint
 
 __all__ = [
     "DEFAULT_CHUNK",
@@ -821,7 +821,11 @@ def main(argv: Iterable[str] | None = None) -> int:
     except ValueError as exc:
         ap.error(str(exc))
 
-    client = _open_client(args)
+    try:
+        client = _open_client(args)
+    except PortBusyError as exc:
+        print(f"diagserv: {exc}", file=sys.stderr)
+        return 1
     try:
         if args.list_only:
             _print_file_list(list_files(client, timeout=args.timeout))

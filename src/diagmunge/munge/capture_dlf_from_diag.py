@@ -24,11 +24,12 @@ Example:
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from pathlib import Path
 from struct import unpack_from
 
-from diagmunge import DiagClient, DIAG_LOG_F, wait_readable
+from diagmunge import DiagClient, PortBusyError, DIAG_LOG_F, wait_readable
 
 # Vendor SPC bodies to try, in order, when --spc auto is requested. The EG25/EC25
 # MDM9607 family was reported to gate LOG_CONFIG behind an SPC unlock.
@@ -63,7 +64,11 @@ def main() -> int:
     codes = parse_codes(args.codes)
     want = set(codes)
     print(f'[cap] opening DIAG {args.diag_port}', flush=True)
-    diag = DiagClient.from_serial(port=args.diag_port)
+    try:
+        diag = DiagClient.from_serial(port=args.diag_port)
+    except PortBusyError as exc:
+        print(f'[cap] {exc}', file=sys.stderr)
+        return 1
 
     if args.spc:
         spcs = _SPC_AUTO if args.spc.lower() == 'auto' else [args.spc]

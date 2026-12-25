@@ -273,6 +273,7 @@ def open_diag_source(
     port: Optional[int] = None,
     scratch_dir: Optional[str] = None,
     hdlc_stats: Optional["hdlc.HdlcStats"] = None,
+    drop_desync: bool = True,
 ) -> Iterator[Record]:
     """Yield :class:`Record` for every DIAG LOG record in ``source``.
 
@@ -298,9 +299,15 @@ def open_diag_source(
     which the framer already drives, so no extra pass is taken. When supplied,
     ``crc_census`` is enabled so ``opcode_frames_crc_ok`` populates too (the
     population count downstream reads); this is **stats-only** — ``verify_crc``
-    stays ``False``, so the yielded record stream is byte-for-byte what it is
+    stays ``False``, so the yielded record stream is exactly what it is
     without the argument. Leave it ``None`` (the default) and the census is
     skipped entirely, exactly as before — existing callers are unaffected.
+
+    ``drop_desync`` (default on): skip a LOG frame whose length field disagrees
+    with its true length. That is two frames joined by a lost ``0x7E``, and its
+    payload is not one record. ``ordinal`` counts only the records yielded.
+    ``False`` keeps such frames; it applies to pcap parts, a raw part is always
+    gated.
 
     Constant memory: the only retained state is the bounded DGE1 window, one
     in-flight HDLC frame, and the single-frame residual.
@@ -377,6 +384,7 @@ def open_diag_source(
             _framed_chunks(),
             stats=hdlc_stats,
             crc_census=hdlc_stats is not None,
+            drop_desync=drop_desync,
         )
     ):
         loc = start.current if attribute else None

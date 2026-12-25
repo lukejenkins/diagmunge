@@ -2,18 +2,21 @@
 # Copyright 2026 Luke Jenkins
 """AT commands on a modem's serial port: send, read the reply, say what it means.
 
-Written from 3GPP TS 27.007. Three parts, all importable without a front end:
+Written from 3GPP TS 27.007. Four parts, all importable without a front end:
 
 * :func:`command` sends one AT command and returns ``(ok, lines)``.
 * :func:`identity` reads maker, model, firmware, IMEI, SIM and registration with
   read-only commands, calling ``on_progress(done, total, line)`` as it goes.
 * :func:`explain` / :func:`explain_error` turn a raw answer into words
   ("registered, home network, LTE"). Pure functions.
+* :func:`radio_cycle` turns the radio off and back on (``AT+CFUN=4``, a wait,
+  then the state it found), for the models in :data:`RADIO_CYCLE_TESTED`.
 
 Nothing here imports pyserial. ``ser`` is anything with ``reset_input_buffer()``,
 ``write(bytes)`` and ``read(n)``: a ``serial.Serial``, or
-:func:`diagmunge.ports.open_port`'s port, or a test double. Nothing here writes
-modem state: every command in :data:`IDENTITY_COMMANDS` is a read.
+:func:`diagmunge.ports.open_port`'s port, or a test double. Only
+:func:`radio_cycle` writes modem state: every command in
+:data:`IDENTITY_COMMANDS` is a read.
 """
 from __future__ import annotations
 
@@ -23,6 +26,7 @@ import time
 __all__ = [
     "FINAL", "UNSUPPORTED", "IDENTITY_COMMANDS", "VENDOR_COMMANDS", "ICCID_FALLBACK",
     "command", "answered", "strip_prefix", "identity", "explain", "explain_error",
+    "RADIO_CYCLE_TESTED", "RADIO_SET_TIMEOUT_S", "radio_cycle", "radio_cycle_supported",
 ]
 
 #: Lines that end an AT reply.
@@ -235,3 +239,167 @@ def explain(cmd: str, value: str) -> str | None:
         if v.upper().startswith("NO SERVICE"):
             return "no service"
     return None
+
+
+# ── radio off and on ─────────────────────────────────────────────────────────
+
+#: Models on which ``AT+CFUN=4`` then ``AT+CFUN=1`` is known to turn the radio off
+#: and back on, named as the modem names itself (``AT+CGMM``), with what was
+#: seen. Keyed on the model, never on the maker: one maker's USB vendor ID covers
+#: a mains-powered gateway this works on and battery hotspots that drop into a
+#: charge-only low-power state on any ``AT+CFUN`` set form. A model is added
+#: after the two commands were tried on that model, not before.
+RADIO_CYCLE_TESTED = {
+    "FX2000-3": "Inseego FX2000: after AT+CFUN=4 then AT+CFUN=1, a DIAG capture that was "
+                "running logged the whole attach again",
+}
+#: Seconds to wait for the reply to an ``AT+CFUN`` set form. It answers once the
+#: radio has changed state, which takes longer than a read.
+RADIO_SET_TIMEOUT_S = 15.0
+
+
+def _model_key(name: str | None) -> str:
+    return re.sub(r"[\s_-]+", "", name or "").upper()
+
+
+def radio_cycle_supported(vendor: str, model: str) -> bool:
+    """True when ``model`` is in :data:`RADIO_CYCLE_TESTED`.
+
+    ``model`` is the modem's own ``AT+CGMM`` answer, not a USB product string:
+    that string can name another model. Case, spaces, hyphens and underscores
+    are ignored, and so is ``vendor`` when the answer starts with it
+    (``"Inseego FX2000-3"``). An unread model is never supported.
+    """
+    name, maker = _model_key(model), _model_key(vendor)
+    tested = {_model_key(k) for k in RADIO_CYCLE_TESTED}
+    return bool(name) and (name in tested or bool(maker) and name.startswith(maker)
+                           and name[len(maker):] in tested)
+
+
+def _cfun(ok: bool, lines: list[str]) -> str | None:
+    """The state in a reply to ``AT+CFUN?`` (``"1"``), or None when it gave none."""
+    for ln in lines if answered(ok, lines) else []:
+        hit = re.match(r"\+?CFUN:\s*(\d+)", ln, re.I)
+        if hit:
+            return hit.group(1)
+    return None
+
+
+#: How a step's reply line starts when the port, not the modem, failed.
+_PORT_ERROR = "(port error:"
+
+
+def _state(lines: list[str], cfun: str | None) -> str:
+    """What the last ``AT+CFUN?`` came to, for a message."""
+    if cfun is not None:
+        return f"the modem says +CFUN: {cfun}"
+    if not lines or lines == ["(no answer)"]:
+        return "the modem did not answer AT+CFUN?"
+    if lines[0].startswith(_PORT_ERROR):
+        return "the AT port failed: " + lines[0][len(_PORT_ERROR):].strip(" )")
+    return "the modem answered AT+CFUN? with " + " | ".join(lines)
+
+
+def radio_cycle(ser, wait_s: float = 10.0, on_progress=None, run=None,
+                sleep=time.sleep) -> dict:
+    """Turn the radio off and back on, so the modem reads the cell's system
+    information again. This changes modem state; call it only for a model
+    :func:`radio_cycle_supported` accepts.
+
+    ``AT+CFUN?``, then ``AT+CFUN=4``, ``wait_s`` seconds, ``AT+CFUN=<what it
+    found>`` and ``AT+CFUN?`` again. Never a second argument: ``AT+CFUN=1,1``
+    reboots a whole device. A modem that is not in ``+CFUN: 1`` to start with
+    is left alone. Once the off command has been sent the radio is put back
+    whatever happens next: an ``ERROR`` reply, an exception from the port, a
+    wait that fails or is interrupted. A put-back that does not read back is
+    tried once more.
+
+    Returns ``{"ok", "found", "after", "fix", "message", "steps"}``:
+
+    * ``ok``: the radio went off for ``wait_s`` and is back as it was found.
+    * ``found`` / ``after``: the ``+CFUN`` state before and after, or None.
+    * ``fix``: the command to type when the radio was not put back, else ``""``.
+    * ``message``: one sentence saying what happened.
+    * ``steps``: every command and reply, in order, as ``{"cmd", "ok", "lines"}``.
+      A command the port failed on has ``ok`` False and the error as its line.
+
+    ``on_progress(line)`` gets a plain line per step and per second of the wait.
+    ``run`` replaces :func:`command` and is called the same way:
+    ``run(ser, cmd, timeout=seconds)``. An exception from ``run`` or ``sleep``
+    is reported in the result, not raised; ``KeyboardInterrupt`` is raised,
+    after the radio has been put back. A ``wait_s`` that is not a number of
+    seconds, 0 or more, raises ``ValueError`` before anything is sent.
+    """
+    try:                                      # before anything is sent to the modem
+        wait_s = float(wait_s)
+    except (TypeError, ValueError):
+        raise ValueError(f"wait_s must be a number of seconds, not {wait_s!r}") from None
+    if not 0 <= wait_s < float("inf"):
+        raise ValueError(f"wait_s must be a number of seconds, 0 or more, not {wait_s!r}")
+    send = run or command
+    res = {"ok": False, "found": None, "after": None, "fix": "", "message": "", "steps": []}
+
+    def tell(line: str) -> None:
+        try:
+            if on_progress:
+                on_progress(line)
+        except Exception:                     # a progress line never stops the put-back
+            pass
+
+    def ask(cmd: str, why: str, timeout: float = 3.0) -> tuple[bool, list[str]]:
+        tell(f"{why} ({cmd})")
+        try:
+            ok, lines = send(ser, cmd, timeout=timeout)
+        except Exception as exc:              # the port failed: recorded, and carried on
+            ok, lines = False, [f"{_PORT_ERROR} {exc})"]
+        res["steps"].append({"cmd": cmd, "ok": ok, "lines": lines})
+        return ok, lines
+
+    ok, lines = ask("AT+CFUN?", "asking the modem if the radio is on")
+    found = res["found"] = res["after"] = _cfun(ok, lines)
+    if found != "1":
+        said = _state(lines, found)
+        if found:
+            said = (f"the radio was not on to begin with: {said}"
+                    + (f", {CFUN[found]}" if found in CFUN else ""))
+        res["message"] = said[0].upper() + said[1:] + ", so nothing was changed"
+        return res
+    back, why, off = f"AT+CFUN={found}", "", None
+    try:
+        off = ask("AT+CFUN=4", "turning the radio off", RADIO_SET_TIMEOUT_S)
+        left = wait_s if off[0] else 0.0
+        while left > 0:
+            tell(f"radio off; turning it back on in {-(-left // 1):.0f} s")
+            sleep(min(1.0, left))
+            left -= 1.0
+    except Exception as exc:                  # the wait failed: put the radio back, then say
+        why = str(exc) or type(exc).__name__
+    finally:
+        # An off command the modem refused: one read to be sure the radio is on,
+        # and no set form unless it is not. Anything else: put it back, then read.
+        port_failed = bool(off) and any(x.startswith(_PORT_ERROR) for x in off[1])
+        refused = not why and not port_failed and not (off and off[0])
+        after = _cfun(*ask("AT+CFUN?", "checking the radio is still on")) if refused else None
+        still_on = refused and after == found
+        for _ in range(2):                    # a put-back that does not read back: once more
+            if after == found:
+                break
+            ask(back, "turning the radio back on", RADIO_SET_TIMEOUT_S)
+            ok, lines = ask("AT+CFUN?", "checking the radio is back on")
+            after = _cfun(ok, lines)
+        res["after"] = after
+        got = " | ".join(off[1]) if off else ""
+        if after != found:
+            res["fix"] = back
+            res["message"] = (f"The radio was not turned back on: type {back} on the AT "
+                              f"port to turn it on ({_state(lines, after)})")
+        elif still_on:
+            res["message"] = (f"The radio was not turned off: AT+CFUN=4 got {got}, and "
+                              f"the modem still says +CFUN: {after}")
+        elif why or not (off and off[0]):
+            res["message"] = ("The radio is back on, but it was not off for the whole "
+                              f"{wait_s:g} s: {why or 'AT+CFUN=4 got ' + got}")
+        else:
+            res["ok"] = True
+            res["message"] = f"The radio was off for {wait_s:g} s and is back on"
+    return res
